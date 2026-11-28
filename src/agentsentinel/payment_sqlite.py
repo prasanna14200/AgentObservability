@@ -143,6 +143,53 @@ class RecoveryReport:
     marked_uncertain: int
 
 
+@dataclass(frozen=True)
+class GatewayOperationView:
+    outcome: Literal[
+        "FOUND",
+        "OPERATION_NOT_FOUND",
+        "FINGERPRINT_MISMATCH",
+        "INVALID_STATE",
+        "STORE_UNAVAILABLE",
+    ]
+    operation_id: str
+    state: str | None = None
+    dispatch_state: str | None = None
+    provider_mode: str | None = None
+    fingerprint: str | None = None
+    result: GatewayResult | None = None
+
+
+@dataclass(frozen=True)
+class RecoveryResult:
+    operation_id: str
+    outcome: Literal[
+        "TRANSITIONED",
+        "TERMINAL",
+        "NOT_STALE",
+        "OPERATION_NOT_FOUND",
+        "FINGERPRINT_MISMATCH",
+        "INVALID_STATE",
+        "STORE_UNAVAILABLE",
+        "STATE_CHANGED",
+    ]
+    reason_code: Literal[
+        "RECOVERED_NOT_DISPATCHED",
+        "RECONCILIATION_REQUIRED",
+        "STORED_TERMINAL_RESULT",
+        "NOT_STALE",
+        "OPERATION_NOT_FOUND",
+        "FINGERPRINT_MISMATCH",
+        "RESERVED_MAY_HAVE_DISPATCHED",
+        "UNKNOWN_DISPATCH_STATE",
+        "STATE_CHANGED_DURING_RECOVERY",
+        "STORE_UNAVAILABLE",
+        "INVALID_TIMESTAMP",
+    ]
+    transitioned: bool
+    result: GatewayResult | None = None
+
+
 class SQLitePaymentStore:
     """One local SQLite file for operations and trusted application-held records.
 
@@ -658,6 +705,197 @@ class SQLitePaymentStore:
         except Exception:
             raise StoreUnavailable("operation finalization unavailable") from None
 
+    def recover_operation(
+        self,
+        operation_id: str,
+        expected_fingerprint: str,
+        *,
+        stale_before: datetime,
+    ) -> RecoveryResult:
+        """Recover exactly one persisted gateway operation without provider or policy calls."""
+        try:
+            operation_id = _check_id(operation_id, "operation identifier")
+            if not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint):
+                return RecoveryResult(
+                    operation_id=operation_id,
+                    outcome="FINGERPRINT_MISMATCH",
+                    reason_code="FINGERPRINT_MISMATCH",
+                    transitioned=False,
+                )
+            if stale_before.tzinfo is None or stale_before.utcoffset() is None:
+                return RecoveryResult(
+                    operation_id=operation_id,
+                    outcome="INVALID_STATE",
+                    reason_code="INVALID_TIMESTAMP",
+                    transitioned=False,
+                )
+            stale_before = stale_before.astimezone(timezone.utc)
+            now = self._now()
+
+            with self._write() as conn:
+                row = conn.execute(
+                    """SELECT operation_id,fingerprint,provider_mode,state,dispatch_state,
+                              result_json,updated_at
+                       FROM operations WHERE operation_id=?""",
+                    (operation_id,),
+                ).fetchone()
+                if row is None:
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="OPERATION_NOT_FOUND",
+                        reason_code="OPERATION_NOT_FOUND",
+                        transitioned=False,
+                    )
+                if row["fingerprint"] != expected_fingerprint:
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="FINGERPRINT_MISMATCH",
+                        reason_code="FINGERPRINT_MISMATCH",
+                        transitioned=False,
+                    )
+
+                state = str(row["state"])
+                dispatch_state = str(row["dispatch_state"])
+                provider_mode = str(row["provider_mode"])
+
+                if dispatch_state not in {"NOT_DISPATCHED", "MAY_HAVE_DISPATCHED"}:
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="INVALID_STATE",
+                        reason_code="UNKNOWN_DISPATCH_STATE",
+                        transitioned=False,
+                    )
+
+                if state in {"COMPLETED", "REJECTED", "REVIEW_REQUIRED", "UNCERTAIN"}:
+                    result = (
+                        GatewayResult.model_validate_json(row["result_json"])
+                        if row["result_json"]
+                        else None
+                    )
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="TERMINAL",
+                        reason_code="STORED_TERMINAL_RESULT",
+                        transitioned=False,
+                        result=result,
+                    )
+
+                try:
+                    updated_at = datetime.fromisoformat(str(row["updated_at"]))
+                    if updated_at.tzinfo is None or updated_at.utcoffset() is None:
+                        raise ValueError("updated_at must be timezone-aware")
+                    updated_at = updated_at.astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="INVALID_STATE",
+                        reason_code="INVALID_TIMESTAMP",
+                        transitioned=False,
+                    )
+
+                if updated_at > stale_before:
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="NOT_STALE",
+                        reason_code="NOT_STALE",
+                        transitioned=False,
+                    )
+
+                if state == "RESERVED" and dispatch_state == "MAY_HAVE_DISPATCHED":
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="INVALID_STATE",
+                        reason_code="RESERVED_MAY_HAVE_DISPATCHED",
+                        transitioned=False,
+                    )
+
+                if state not in {"RESERVED", "CLAIMED"}:
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="INVALID_STATE",
+                        reason_code="UNKNOWN_DISPATCH_STATE",
+                        transitioned=False,
+                    )
+
+                if dispatch_state == "MAY_HAVE_DISPATCHED":
+                    if state != "CLAIMED":
+                        return RecoveryResult(
+                            operation_id=operation_id,
+                            outcome="INVALID_STATE",
+                            reason_code="RESERVED_MAY_HAVE_DISPATCHED",
+                            transitioned=False,
+                        )
+                    result = GatewayResult(
+                        operation_id=operation_id,
+                        decision=None,
+                        provider_mode=provider_mode,
+                        status="UNCERTAIN",
+                        reason_codes=("RECONCILIATION_REQUIRED",),
+                    )
+                    new_state = "UNCERTAIN"
+                    reason_code = "RECONCILIATION_REQUIRED"
+                    outcome_reason = "RECONCILIATION_REQUIRED"
+                else:
+                    result = GatewayResult(
+                        operation_id=operation_id,
+                        decision=None,
+                        provider_mode=provider_mode,
+                        status="REJECTED",
+                        reason_codes=("RECOVERY_NOT_DISPATCHED",),
+                    )
+                    new_state = "REJECTED"
+                    reason_code = "OPERATION_NOT_DISPATCHED"
+                    outcome_reason = "RECOVERED_NOT_DISPATCHED"
+
+                changed = conn.execute(
+                    """UPDATE operations
+                       SET state=?,result_json=?,updated_at=?
+                       WHERE operation_id=? AND fingerprint=? AND state=?
+                         AND dispatch_state=? AND updated_at=?""",
+                    (
+                        new_state,
+                        result.model_dump_json(),
+                        now.isoformat(),
+                        operation_id,
+                        expected_fingerprint,
+                        state,
+                        dispatch_state,
+                        str(row["updated_at"]),
+                    ),
+                ).rowcount
+                if changed != 1:
+                    return RecoveryResult(
+                        operation_id=operation_id,
+                        outcome="STATE_CHANGED",
+                        reason_code="STATE_CHANGED_DURING_RECOVERY",
+                        transitioned=False,
+                    )
+
+                self._event(
+                    conn,
+                    operation_id,
+                    state,
+                    new_state,
+                    "recovery",
+                    now,
+                    provider_mode=provider_mode,
+                    reason_code=reason_code,
+                )
+            return RecoveryResult(
+                operation_id=operation_id,
+                outcome="TRANSITIONED",
+                reason_code=outcome_reason,
+                transitioned=True,
+                result=result,
+            )
+        except (StoreUnavailable, sqlite3.Error, OSError, TypeError, ValueError):
+            return RecoveryResult(
+                operation_id=operation_id,
+                outcome="STORE_UNAVAILABLE",
+                reason_code="STORE_UNAVAILABLE",
+                transitioned=False,
+            )
+
     def recover_stale_operations(
         self, *, stale_before: datetime, limit: int = 100
     ) -> RecoveryReport:
@@ -751,6 +989,98 @@ class SQLitePaymentStore:
                 return changed == 1
         except Exception:
             raise StoreUnavailable("authorization revocation unavailable") from None
+
+    def lookup_operation(
+        self,
+        operation_id: str,
+        expected_fingerprint: str,
+    ) -> GatewayOperationView:
+        """Read exactly one operation for recovery; never transitions or invokes providers."""
+        try:
+            operation_id = _check_id(operation_id, "operation identifier")
+            if not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint):
+                return GatewayOperationView(
+                    outcome="FINGERPRINT_MISMATCH",
+                    operation_id=operation_id,
+                )
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    """SELECT operation_id,fingerprint,provider_mode,state,dispatch_state,result_json
+                       FROM operations WHERE operation_id=?""",
+                    (operation_id,),
+                ).fetchone()
+            if row is None:
+                return GatewayOperationView(
+                    outcome="OPERATION_NOT_FOUND",
+                    operation_id=operation_id,
+                )
+            if row["fingerprint"] != expected_fingerprint:
+                return GatewayOperationView(
+                    outcome="FINGERPRINT_MISMATCH",
+                    operation_id=operation_id,
+                    fingerprint=str(row["fingerprint"]),
+                )
+
+            state = str(row["state"])
+            dispatch_state = str(row["dispatch_state"])
+            provider_mode = str(row["provider_mode"])
+            if state not in {"RESERVED", "CLAIMED", "COMPLETED", "REJECTED", "REVIEW_REQUIRED", "UNCERTAIN"}:
+                return GatewayOperationView(
+                    outcome="INVALID_STATE",
+                    operation_id=operation_id,
+                    state=state,
+                    dispatch_state=dispatch_state,
+                    provider_mode=provider_mode,
+                    fingerprint=str(row["fingerprint"]),
+                )
+            if state == "RESERVED" and dispatch_state == "MAY_HAVE_DISPATCHED":
+                return GatewayOperationView(
+                    outcome="INVALID_STATE",
+                    operation_id=operation_id,
+                    state=state,
+                    dispatch_state=dispatch_state,
+                    provider_mode=provider_mode,
+                    fingerprint=str(row["fingerprint"]),
+                )
+            if dispatch_state not in {"NOT_DISPATCHED", "MAY_HAVE_DISPATCHED"}:
+                return GatewayOperationView(
+                    outcome="INVALID_STATE",
+                    operation_id=operation_id,
+                    state=state,
+                    dispatch_state=dispatch_state,
+                    provider_mode=provider_mode,
+                    fingerprint=str(row["fingerprint"]),
+                )
+
+            result = None
+            if state in {"COMPLETED", "REJECTED", "REVIEW_REQUIRED", "UNCERTAIN"}:
+                if row["result_json"]:
+                    try:
+                        result = GatewayResult.model_validate_json(row["result_json"])
+                    except (TypeError, ValueError):
+                        return GatewayOperationView(
+                            outcome="INVALID_STATE",
+                            operation_id=operation_id,
+                            state=state,
+                            dispatch_state=dispatch_state,
+                            provider_mode=provider_mode,
+                            fingerprint=str(row["fingerprint"]),
+                        )
+
+            return GatewayOperationView(
+                outcome="FOUND",
+                operation_id=operation_id,
+                state=state,
+                dispatch_state=dispatch_state,
+                provider_mode=provider_mode,
+                fingerprint=str(row["fingerprint"]),
+                result=result,
+            )
+        except (StoreUnavailable, sqlite3.Error, OSError, TypeError, ValueError):
+            return GatewayOperationView(
+                outcome="STORE_UNAVAILABLE",
+                operation_id=operation_id,
+            )
 
     def audit_operation(self, operation_id: str) -> OperationAudit | None:
         """Read-only safe operation view; application must control who can call it."""

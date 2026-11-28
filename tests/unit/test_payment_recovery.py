@@ -175,6 +175,274 @@ class FakeVerifier(TestOnlyOutcomeVerifier):
         )
 
 
+def test_targeted_recovery_reserved_not_dispatched(tmp_path):
+    db = tmp_path / "targeted_reserved.sqlite"
+    request = make_intent()
+    seed_authorization(db, request)
+    repository = payment_store(db)
+    repository.reserve_intent(request, CONTEXT, _fingerprint(request, CONTEXT))
+
+    result = repository.recover_operation(
+        request.operation_id,
+        _fingerprint(request, CONTEXT),
+        stale_before=NOW + timedelta(seconds=1),
+    )
+
+    assert result.transitioned is True
+    assert result.outcome == "TRANSITIONED"
+    assert result.result is not None
+    assert result.result.status == "REJECTED"
+    assert result.result.reason_codes == ("RECOVERY_NOT_DISPATCHED",)
+    assert row_state(db, request.operation_id) == ("REJECTED", "NOT_DISPATCHED")
+
+
+def test_targeted_recovery_claimed_not_dispatched(tmp_path):
+    db = tmp_path / "targeted_claimed.sqlite"
+    request = make_intent()
+    seed_authorization(db, request)
+    repository = payment_store(db)
+    fingerprint, _ = reserve_and_claim(repository, request)
+
+    result = repository.recover_operation(
+        request.operation_id,
+        fingerprint,
+        stale_before=NOW + timedelta(seconds=1),
+    )
+
+    assert result.transitioned is True
+    assert result.result is not None
+    assert result.result.status == "REJECTED"
+    assert row_state(db, request.operation_id) == ("REJECTED", "NOT_DISPATCHED")
+
+
+def test_targeted_recovery_may_have_dispatched_is_uncertain(tmp_path):
+    db = tmp_path / "targeted_uncertain.sqlite"
+    request = make_intent()
+    seed_authorization(db, request)
+    repository = payment_store(db)
+    fingerprint, _ = reserve_and_claim(repository, request, mark_dispatched=True)
+
+    result = repository.recover_operation(
+        request.operation_id,
+        fingerprint,
+        stale_before=NOW + timedelta(seconds=1),
+    )
+
+    assert result.transitioned is True
+    assert result.result is not None
+    assert result.result.status == "UNCERTAIN"
+    assert result.result.reason_codes == ("RECONCILIATION_REQUIRED",)
+    assert row_state(db, request.operation_id) == ("UNCERTAIN", "MAY_HAVE_DISPATCHED")
+
+
+def test_targeted_recovery_reserved_may_have_dispatched_is_invalid(tmp_path):
+    db = tmp_path / "targeted_invalid.sqlite"
+    request = make_intent()
+    repository = payment_store(db)
+    fingerprint = _fingerprint(request, CONTEXT)
+    repository.reserve_intent(request, CONTEXT, fingerprint)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE operations SET dispatch_state='MAY_HAVE_DISPATCHED',updated_at=? WHERE operation_id=?",
+            (NOW.isoformat(), request.operation_id),
+        )
+        conn.commit()
+
+    result = repository.recover_operation(
+        request.operation_id,
+        fingerprint,
+        stale_before=NOW + timedelta(seconds=1),
+    )
+
+    assert result.outcome == "INVALID_STATE"
+    assert result.reason_code == "RESERVED_MAY_HAVE_DISPATCHED"
+    assert result.transitioned is False
+    assert row_state(db, request.operation_id) == ("RESERVED", "MAY_HAVE_DISPATCHED")
+
+
+def test_targeted_recovery_missing_fingerprint_and_nonstale(tmp_path):
+    db = tmp_path / "targeted_guards.sqlite"
+    request = make_intent()
+    repository = payment_store(db)
+    fingerprint = _fingerprint(request, CONTEXT)
+    repository.reserve_intent(request, CONTEXT, fingerprint)
+
+    missing = repository.recover_operation(
+        "operation_missing",
+        fingerprint,
+        stale_before=NOW + timedelta(seconds=1),
+    )
+    mismatch = repository.recover_operation(
+        request.operation_id,
+        "0" * 64,
+        stale_before=NOW + timedelta(seconds=1),
+    )
+    not_stale = repository.recover_operation(
+        request.operation_id,
+        fingerprint,
+        stale_before=NOW - timedelta(seconds=1),
+    )
+
+    assert missing.outcome == "OPERATION_NOT_FOUND"
+    assert mismatch.outcome == "FINGERPRINT_MISMATCH"
+    assert not_stale.outcome == "NOT_STALE"
+    assert row_state(db, request.operation_id) == ("RESERVED", "NOT_DISPATCHED")
+
+
+def test_targeted_recovery_terminal_and_review_replay(tmp_path):
+    db = tmp_path / "targeted_terminal.sqlite"
+    request = make_intent()
+    repository = payment_store(db)
+    fingerprint = _fingerprint(request, CONTEXT)
+    repository.reserve_intent(request, CONTEXT, fingerprint)
+    terminal = GatewayResult(
+        operation_id=request.operation_id,
+        decision=None,
+        provider_mode="MOCK",
+        status="REJECTED",
+        reason_codes=("RECOVERY_NOT_DISPATCHED",),
+    )
+    repository.finish(request.operation_id, fingerprint, terminal)
+
+    result = repository.recover_operation(
+        request.operation_id,
+        fingerprint,
+        stale_before=NOW + timedelta(seconds=1),
+    )
+
+    assert result.outcome == "TERMINAL"
+    assert result.transitioned is False
+    assert result.result is not None
+    assert result.result.status == "REJECTED"
+
+
+def test_targeted_recovery_review_required_is_preserved(tmp_path):
+    db = tmp_path / "targeted_review.sqlite"
+    request = make_intent()
+    repository = payment_store(db)
+    fingerprint = _fingerprint(request, CONTEXT)
+    repository.reserve_intent(request, CONTEXT, fingerprint)
+    review = GatewayResult(
+        operation_id=request.operation_id,
+        decision=None,
+        provider_mode="MOCK",
+        status="REVIEW_REQUIRED",
+        reason_codes=("POLICY_REVIEW",),
+    )
+    repository.finish(request.operation_id, fingerprint, review)
+
+    result = repository.recover_operation(
+        request.operation_id,
+        fingerprint,
+        stale_before=NOW + timedelta(seconds=1),
+    )
+
+    assert result.outcome == "TERMINAL"
+    assert result.result is not None
+    assert result.result.status == "REVIEW_REQUIRED"
+
+
+def test_targeted_recovery_concurrent_and_unrelated_operation(tmp_path):
+    db = tmp_path / "targeted_concurrent.sqlite"
+    request = make_intent("operation_target")
+    unrelated = make_intent("operation_unrelated")
+    repository = payment_store(db)
+    target_fingerprint = _fingerprint(request, CONTEXT)
+    unrelated_fingerprint = _fingerprint(unrelated, CONTEXT)
+    repository.reserve_intent(request, CONTEXT, target_fingerprint)
+    repository.reserve_intent(unrelated, CONTEXT, unrelated_fingerprint)
+
+    def recover(_):
+        store = payment_store(db)
+        return store.recover_operation(
+            request.operation_id,
+            target_fingerprint,
+            stale_before=NOW + timedelta(seconds=1),
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(recover, range(8)))
+
+    assert sum(result.transitioned for result in results) == 1
+    assert row_state(db, request.operation_id)[0] == "REJECTED"
+    assert row_state(db, unrelated.operation_id) == ("RESERVED", "NOT_DISPATCHED")
+
+
+def test_gateway_lookup_database_unavailable(tmp_path):
+    db = tmp_path / "lookup_unavailable.sqlite"
+    request = make_intent()
+    repository = payment_store(db)
+    fingerprint = _fingerprint(request, CONTEXT)
+    repository.reserve_intent(request, CONTEXT, fingerprint)
+
+    db.unlink()
+    view = repository.lookup_operation(request.operation_id, fingerprint)
+
+    assert view.outcome == "STORE_UNAVAILABLE"
+
+
+def test_gateway_lookup_missing_and_fingerprint_mismatch(tmp_path):
+    db = tmp_path / "lookup_guards.sqlite"
+    request = make_intent()
+    repository = payment_store(db)
+    fingerprint = _fingerprint(request, CONTEXT)
+
+    missing = repository.lookup_operation(request.operation_id, fingerprint)
+    assert missing.outcome == "OPERATION_NOT_FOUND"
+
+    repository.reserve_intent(request, CONTEXT, fingerprint)
+    mismatch = repository.lookup_operation(request.operation_id, "0" * 64)
+    assert mismatch.outcome == "FINGERPRINT_MISMATCH"
+
+
+def test_gateway_lookup_terminal_and_may_have_dispatched(tmp_path):
+    db = tmp_path / "lookup_states.sqlite"
+    request = make_intent()
+    seed_authorization(db, request)
+    repository = payment_store(db)
+    fingerprint, _ = reserve_and_claim(repository, request, mark_dispatched=True)
+
+    found = repository.lookup_operation(request.operation_id, fingerprint)
+    assert found.outcome == "FOUND"
+    assert found.state == "CLAIMED"
+    assert found.dispatch_state == "MAY_HAVE_DISPATCHED"
+
+    repository.finish(
+        request.operation_id,
+        fingerprint,
+        GatewayResult(
+            operation_id=request.operation_id,
+            decision=None,
+            provider_mode="MOCK",
+            status="UNCERTAIN",
+            reason_codes=("RECONCILIATION_REQUIRED",),
+        ),
+    )
+    terminal = repository.lookup_operation(request.operation_id, fingerprint)
+    assert terminal.outcome == "FOUND"
+    assert terminal.state == "UNCERTAIN"
+    assert terminal.result is not None
+    assert terminal.result.status == "UNCERTAIN"
+
+
+def test_gateway_lookup_reserved_may_have_dispatched_is_invalid(tmp_path):
+    db = tmp_path / "lookup_invalid.sqlite"
+    request = make_intent()
+    repository = payment_store(db)
+    fingerprint = _fingerprint(request, CONTEXT)
+    repository.reserve_intent(request, CONTEXT, fingerprint)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE operations SET dispatch_state='MAY_HAVE_DISPATCHED',updated_at=? WHERE operation_id=?",
+            (NOW.isoformat(), request.operation_id),
+        )
+
+    view = repository.lookup_operation(request.operation_id, fingerprint)
+    assert view.outcome == "INVALID_STATE"
+    assert view.state == "RESERVED"
+    assert view.dispatch_state == "MAY_HAVE_DISPATCHED"
+
+
 def test_recovery_after_reservation_before_claim_rejects_without_consuming_auth(tmp_path):
     db = tmp_path / "recovery.sqlite"
     request = make_intent()

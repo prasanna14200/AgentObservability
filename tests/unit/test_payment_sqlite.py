@@ -4,6 +4,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -47,7 +48,7 @@ def authorization(request=None, **changes):
 
 def seed_test_authorization(db: Path, record: PaymentAuthorization, principal="principal_001"):
     """Direct SQL fixture only; intentionally absent from the production store API."""
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
         conn.execute("""INSERT INTO authorizations
             (authorization_id,issuer_id,principal_id,scope_id,intent_id,operation_id,merchant_id,
              amount_text,currency,action,target_order_id,issued_at,expires_at,status,closed_at,record_origin)
@@ -57,6 +58,7 @@ def seed_test_authorization(db: Path, record: PaymentAuthorization, principal="p
              record.money.currency, record.action, record.target_order_id,
              record.issued_at.isoformat(), record.expires_at.isoformat(), record.status,
              record.closed_at.isoformat() if record.closed_at else None, record.record_origin))
+        conn.commit()
 
 
 class FakeAdapter(TestOnlyAdapter):
@@ -101,12 +103,12 @@ def gateway(repository, adapter=None):
 
 
 def operation_row(db):
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
         return conn.execute("SELECT state,attempt_id,idempotency_key,provider_order_id,provider_capture_id FROM operations").fetchone()
 
 
 def authorization_status(db):
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
         return conn.execute("SELECT status FROM authorizations").fetchone()[0]
 
 
@@ -270,9 +272,10 @@ def test_claim_transaction_rolls_back_on_operation_update_failure(tmp_path):
     request = intent()
     repository.reserve_intent(request, CONTEXT, _fingerprint(request, CONTEXT))
     decision = PaymentPolicy(repository, clock=lambda: NOW).evaluate(request, CONTEXT)
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
         conn.execute("""CREATE TRIGGER fail_claim BEFORE UPDATE OF state ON operations
             WHEN NEW.state='CLAIMED' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END""")
+        conn.commit()
     with pytest.raises(StoreUnavailable):
         repository.claim(CONTEXT, request, decision)
     assert authorization_status(db) == "issued"
@@ -423,7 +426,7 @@ def test_reconciliation_can_record_no_payment_and_audit_transition(tmp_path):
     repository.reserve_intent(request, CONTEXT, _fingerprint(request, CONTEXT))
     result = SQLiteReconciler(repository, FakeVerifier("NO_PAYMENT", order_id=None)).reconcile(request.operation_id)
     assert result.status == "REJECTED"
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
         events = conn.execute("SELECT from_state,to_state,event_type FROM operation_events ORDER BY event_id").fetchall()
     assert events == [(None, "RESERVED", "reserve"), ("RESERVED", "REJECTED", "verified_reconciliation")]
 

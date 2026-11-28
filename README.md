@@ -139,6 +139,34 @@ the command at existing user or Sandbox data. Do not expose this prototype to a
 public network. `/health` is liveness; `/ready` checks only local approval-store
 kill-switch availability.
 
+## Versioned payment proposal API
+
+The local FastAPI service exposes only `POST /v1/payments/propose` as a general
+proposal API. Set a separate `AGENTSENTINEL_API_SECRET` of at least 32
+characters and use `AGENTSENTINEL_API_PRINCIPAL_ID` /
+`AGENTSENTINEL_API_SCOPE_ID` for the single-tenant MVP. The route does not issue
+authorization or execute an adapter directly; it submits the proposal through
+`TrustedGatewayEntryPoint`.
+
+```powershell
+$env:AGENTSENTINEL_API_SECRET = "replace-with-a-local-api-secret-at-least-32"
+$env:APPROVER_SECRET = "replace-with-a-local-approver-secret-at-least-32"
+.\.venv\Scripts\python.exe run.py
+```
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/v1/payments/propose `
+  -H "Authorization: Bearer $env:AGENTSENTINEL_API_SECRET" `
+  -H "Idempotency-Key: purchase-key-20261128-001" `
+  -H "Content-Type: application/json" `
+  -d '{"merchant_id":"merchant_001","amount":"25.00","currency":"USD","purpose":"Purchase one office keyboard","action":"create_order","target_order_id":null}'
+```
+
+See [docs/API_CONTRACT_V1.md](docs/API_CONTRACT_V1.md). The endpoint stores
+SQLite idempotency replay data and may use mock or explicitly enabled Sandbox
+adapters. It does not implement refunds, cancellation, a status endpoint,
+PostgreSQL or a recovery worker.
+
 The in-process comparison is the judge-runnable mock payment demonstration.
 The seeded dashboard runner, `scripts/run_demo_dashboard.py`, is deliberately
 disabled until its Windows demo-data boundary can be independently established;

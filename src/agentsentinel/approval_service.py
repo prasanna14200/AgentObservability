@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.exceptions import RequestValidationError
 from pydantic import AwareDatetime, field_validator
 
 from agentsentinel.observability.payment_events import (
@@ -25,6 +26,7 @@ from agentsentinel.payment_policy import AuthenticatedScope, PolicyAudit, Policy
 from agentsentinel.payment_provider import ProviderMode
 from agentsentinel.schema.payment import Money, PaymentAction, PaymentAuthorization, PaymentIntent, PaymentModel, _check_id
 from agentsentinel.schema.payment_telemetry import PaymentEventType
+from agentsentinel.payment_api import validate_api_secret
 
 ApprovalState = Literal["PENDING", "APPROVED", "REJECTED", "EXPIRED"]
 ApprovalReason = str
@@ -930,6 +932,9 @@ def create_app(
     db_path: str | Path | None = None,
     approver_secret: str | None = None,
     viewer_secret: str | None = None,
+    api_secret: str | None = None,
+    api_principal_id: str | None = None,
+    api_scope_id: str | None = None,
     telemetry_db_path: str | Path | None = None,
     failures_path: str | Path | None = None,
     demo_mode: bool = False,
@@ -937,6 +942,7 @@ def create_app(
     host: str = "127.0.0.1",
     public_demo_mode: bool | None = None,
     evaluator_db_path: str | Path | None = None,
+    payment_entrypoint: object | None = None,
 ) -> FastAPI:
     if public_demo_mode is None:
         public_demo_mode = _environment_flag("AGENTSENTINEL_PUBLIC_DEMO")
@@ -949,14 +955,97 @@ def create_app(
     db_path = Path(db_path or os.environ.get("APPROVAL_DB_PATH", "data/paypal_sandbox/gateway_demo.sqlite"))
     db_path.parent.mkdir(parents=True, exist_ok=True)
     store = ApprovalStore(db_path, ttl_seconds=ttl_seconds)
+
+    api_secret = api_secret or os.environ.get("AGENTSENTINEL_API_SECRET")
+    if not validate_api_secret(api_secret):
+        api_secret = None
+    api_principal_id = api_principal_id or os.environ.get("AGENTSENTINEL_API_PRINCIPAL_ID", "single_tenant_principal")
+    api_scope_id = api_scope_id or os.environ.get("AGENTSENTINEL_API_SCOPE_ID", "single_tenant_scope")
+
+    from agentsentinel.payment_api import (
+        MockPaymentAdapter,
+        ServerContextProvider,
+        SQLitePaymentIdempotencyStore,
+        create_payment_api_router,
+    )
+    from agentsentinel.observability.collector import TraceCollector
+    from agentsentinel.payment_gateway import PaymentGateway, TrustedGatewayEntryPoint
+    from agentsentinel.payment_policy import PaymentPolicy
+    from agentsentinel.payment_provider import ProviderModeConfig
+    from agentsentinel.payment_sqlite import SQLitePaymentStore
+
+    api_idempotency_store = SQLitePaymentIdempotencyStore(db_path)
+    payment_store: object | None = None
+
+    if payment_entrypoint is None and api_secret:
+        payment_store = SQLitePaymentStore(db_path, trusted_issuer_id="trusted_approval_service")
+        provider_mode = ProviderModeConfig.from_environment()
+        adapter: object = MockPaymentAdapter()
+        sandbox_enabled = False
+
+        if provider_mode.mode == "SANDBOX":
+            sandbox_enabled = os.environ.get("AGENTSENTINEL_SANDBOX_EXECUTION", "false").strip().lower() in {"1", "true"}
+            try:
+                from agentsentinel.paypal_sandbox import PayPalSandboxClient, SandboxConfig
+                from agentsentinel.payment_sandbox_adapter import SandboxPaymentAdapter
+
+                if sandbox_enabled:
+                    sandbox_values = {name: os.environ[name] for name in (
+                        "PAYPAL_ENVIRONMENT",
+                        "PAYPAL_CLIENT_ID",
+                        "PAYPAL_CLIENT_SECRET",
+                        "PAYPAL_MERCHANT_ID",
+                    ) if name in os.environ}
+                    adapter = SandboxPaymentAdapter(
+                        PayPalSandboxClient(SandboxConfig.from_values(sandbox_values))
+                    )
+            except Exception:
+                adapter = None
+
+        collector = TraceCollector(telemetry_db_path or (db_path.parent / "collected"))
+        telemetry_publisher = PaymentTelemetryPublisher(collector)
+        gateway = PaymentGateway(
+            PaymentPolicy(payment_store),
+            payment_store,
+            payment_store,
+            adapter,
+            enable_sandbox_execution=sandbox_enabled,
+            kill_switch=store,
+            telemetry_publisher=telemetry_publisher,
+            provider_mode=provider_mode,
+        )
+        payment_entrypoint = TrustedGatewayEntryPoint(
+            gateway,
+            ServerContextProvider(api_principal_id, api_scope_id),
+        )
+    elif payment_entrypoint is not None:
+        provider_mode = getattr(payment_entrypoint, "provider_mode", None)
+        provider_mode = ProviderModeConfig.mock() if provider_mode is None else provider_mode
+    else:
+        provider_mode = ProviderModeConfig.mock()
+
     app = FastAPI(
         title="AgentSentinel mock-only evaluator" if public_demo_mode else "AgentSentinel approval service",
         docs_url=None if public_demo_mode else "/docs",
         openapi_url=None if public_demo_mode else "/openapi.json",
         redoc_url=None,
     )
+    @app.exception_handler(RequestValidationError)
+    async def sanitized_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        detail = []
+        for error in exc.errors():
+            detail.append({
+                "type": str(error.get("type", "invalid_request"))[:128],
+                "loc": [str(part)[:128] for part in error.get("loc", ())],
+                "msg": str(error.get("msg", "invalid request"))[:512],
+            })
+        return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"detail": detail})
+
     app.state.approval_store = store
     app.state.public_demo_mode = public_demo_mode
+    app.state.payment_entrypoint = payment_entrypoint
+    app.state.payment_idempotency_store = api_idempotency_store
+    app.state.payment_store = payment_store
 
     @app.middleware("http")
     async def disable_public_demo_writes(request: Request, call_next: Any) -> Any:
@@ -995,6 +1084,17 @@ def create_app(
             demo_mode=demo_mode,
             public_demo_mode=public_demo_mode,
             secure_cookies=secure_cookies,
+        )
+    )
+
+    app.include_router(
+        create_payment_api_router(
+            idempotency_store=api_idempotency_store,
+            entrypoint=payment_entrypoint,
+            api_secret=api_secret,
+            principal_id=api_principal_id,
+            scope_id=api_scope_id,
+            provider_mode=provider_mode.mode,
         )
     )
 
