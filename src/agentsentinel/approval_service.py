@@ -204,6 +204,10 @@ class ApprovalStore:
             raise RuntimeError("trusted approval clock unavailable")
         return now
 
+    @property
+    def persistence_identity(self) -> str:
+        return f"sqlite:{self.path.resolve()}"
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=1.0, isolation_level=None)
         conn.row_factory = sqlite3.Row

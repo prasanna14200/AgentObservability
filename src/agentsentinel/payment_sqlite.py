@@ -213,6 +213,10 @@ class SQLitePaymentStore:
             raise ValueError("a local file path and nonnegative timeout are required")
         self._initialize()
 
+    @property
+    def persistence_identity(self) -> str:
+        return f"sqlite:{self.path.resolve()}"
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=self.timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row

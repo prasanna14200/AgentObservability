@@ -218,16 +218,22 @@ class PaymentGateway:
         self._kill_switch = kill_switch
         self._telemetry_publisher = telemetry_publisher
         if kill_switch is not None:
-            paths = tuple(getattr(dependency, "path", None) for dependency in
-                          (operations, consumer, kill_switch))
-            if any(path is None for path in paths):
-                raise ValueError("kill switch requires payment and approval stores with shared SQLite path")
-            try:
-                resolved_paths = tuple(Path(path).resolve() for path in paths)
-            except (OSError, TypeError, ValueError):
-                raise ValueError("kill switch store paths could not be verified") from None
-            if len(set(resolved_paths)) != 1:
-                raise ValueError("kill switch and payment stores must use the same SQLite database")
+            identities = tuple(getattr(dependency, "persistence_identity", None) for dependency in
+                               (operations, consumer, kill_switch))
+            if all(identity is not None for identity in identities):
+                if len(set(identities)) != 1:
+                    raise ValueError("kill switch and payment stores must use the same persistence boundary")
+            else:
+                paths = tuple(getattr(dependency, "path", None) for dependency in
+                              (operations, consumer, kill_switch))
+                if any(path is None for path in paths):
+                    raise ValueError("kill switch requires payment and approval stores with shared SQLite path")
+                try:
+                    resolved_paths = tuple(Path(path).resolve() for path in paths)
+                except (OSError, TypeError, ValueError):
+                    raise ValueError("kill switch store paths could not be verified") from None
+                if len(set(resolved_paths)) != 1:
+                    raise ValueError("kill switch and payment stores must use the same SQLite database")
         if isinstance(adapter, SandboxOnlyAdapter) and self._provider_mode.mode != "SANDBOX":
             raise ValueError("Sandbox adapter requires explicit SANDBOX provider mode")
         if isinstance(adapter, LiveOnlyAdapter) and self._provider_mode.mode != "LIVE":
@@ -617,6 +623,15 @@ class PaymentGateway:
     def validate_approval_store(self, approval_store: ApprovalRequestStore) -> None:
         if self._kill_switch is None:
             raise ValueError("human approval requires a trusted kill-switch store")
+        identities = tuple(
+            getattr(dependency, "persistence_identity", None)
+            for dependency in (self._operations, self._consumer, self._kill_switch, approval_store)
+        )
+        if all(identity is not None for identity in identities):
+            if len(set(identities)) != 1:
+                raise ValueError("approval and payment stores must share one persistence boundary")
+            return
+
         paths = tuple(
             getattr(dependency, "path", None)
             for dependency in (self._operations, self._consumer, self._kill_switch, approval_store)

@@ -20,6 +20,12 @@ from agentsentinel.payment_gateway import AdapterOutcome, PaymentGateway, TestOn
 from agentsentinel.payment_policy import AuthenticatedScope, PaymentPolicy
 from agentsentinel.payment_sqlite import SQLitePaymentStore, SafetyLimits, StoreUnavailable
 from agentsentinel.schema.payment import Money, PaymentIntent
+from agentsentinel.persistence import (
+    AuthorizationRepositoryAndConsumer,
+    KillSwitchRepository,
+    PaymentOperationRepository,
+    PersistenceIdentity,
+)
 
 NOW = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
 CONTEXT = AuthenticatedScope(principal_id="day13_user", scope_id="day13_scope")
@@ -600,12 +606,44 @@ def test_invalid_kill_switch_value_fails_closed(tmp_path):
         ).fetchone()[0] == "issued"
 
 
+def test_sqlite_stores_satisfy_persistence_contracts(tmp_path):
+    payment_store = SQLitePaymentStore(tmp_path / "protocol.sqlite", trusted_issuer_id="issuer")
+    approval_store = ApprovalStore(tmp_path / "protocol.sqlite", trusted_issuer_id="issuer")
+
+    assert isinstance(payment_store, PaymentOperationRepository)
+    assert isinstance(payment_store, AuthorizationRepositoryAndConsumer)
+    assert isinstance(payment_store, PersistenceIdentity)
+    assert isinstance(approval_store, KillSwitchRepository)
+    assert isinstance(approval_store, PersistenceIdentity)
+    assert payment_store.persistence_identity == approval_store.persistence_identity
+
+
+def test_backend_identity_mismatch_fails_gateway_configuration(tmp_path):
+    class MismatchedSafetyStore:
+        persistence_identity = "sqlite:other"
+
+        def is_kill_switch_active(self):
+            return False
+
+    intent = make_intent("operation_backend_identity_mismatch")
+    _, payment_store = approved_fixture(tmp_path / "payment.sqlite", intent)
+
+    with pytest.raises(ValueError, match="same persistence boundary"):
+        PaymentGateway(
+            PaymentPolicy(payment_store, clock=lambda: NOW),
+            payment_store,
+            payment_store,
+            CountingAdapter(),
+            kill_switch=MismatchedSafetyStore(),
+        )
+
+
 def test_kill_switch_store_path_mismatch_fails_gateway_configuration(tmp_path):
     intent = make_intent("operation_switch_path_mismatch")
     approvals, payment_store = approved_fixture(tmp_path / "payment.sqlite", intent)
     other_switch = ApprovalStore(tmp_path / "other.sqlite", clock=lambda: NOW)
 
-    with pytest.raises(ValueError, match="same SQLite database"):
+    with pytest.raises(ValueError, match="same persistence boundary"):
         PaymentGateway(
             PaymentPolicy(payment_store, clock=lambda: NOW),
             payment_store,
