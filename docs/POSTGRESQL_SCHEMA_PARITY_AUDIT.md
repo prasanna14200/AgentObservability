@@ -1,0 +1,151 @@
+# PostgreSQL Schema Parity Audit
+
+**Scope:** Evidence-based comparison of SQLite persistence and the PostgreSQL schema after Phase 2.3 hardening. The matrix records the original `p21_0001` state; the Phase 2.3 addendum below supersedes its statements about schema-only audit/outbox protections. This review does not implement a PostgreSQL repository or infer runtime parity from DDL.
+
+**Executive summary:** Overall parity is **PARTIAL**. Alembic revisions `p21_0001` and `p23_0002` define the designed tables, constraints, indexes, append-only protections, audit-chain/head checks, outbox fencing, and schema-definition preflight. The runtime application role has no table or sequence privileges in this phase. SQLite remains the only runtime payment backend. No PostgreSQL payment/approval/idempotency repository, transaction coordinator, recovery worker, audit publisher, or reconciliation service exists. The schema therefore does not yet provide the transaction and concurrency guarantees currently enforced by SQLite application code.
+
+Relevant contracts are protocols only, not a PostgreSQL implementation: [persistence.py](../src/agentsentinel/persistence.py#L12-L61). The initial migration is [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py), hardening is [p23_0002_schema_hardening.py](../migrations/versions/p23_0002_schema_hardening.py), and the explicit Alembic environment is [env.py](../migrations/env.py).
+
+## Parity Matrix
+
+| Invariant | Class | Existing SQLite enforcement | PostgreSQL schema equivalent | Gap, transaction, or ownership requirement |
+|---|---|---|---|---|
+| 1. Approval lifecycle | **PARTIAL** | `approvals` and `approval_events` have status/identity columns; create, expire, reject, and approve write state and event in SQLite transactions. Approval/authorization binding is revalidated in application code. [approval_service.py](../src/agentsentinel/approval_service.py#L241-L300) [approval_service.py](../src/agentsentinel/approval_service.py#L399-L520) [approval_service.py](../src/agentsentinel/approval_service.py#L612-L820) | `payment_approvals` has status, expiry, action/target, money, fingerprint, and snapshot checks; `approval_events` has action/reason checks and an index. [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L53-L109) [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L561-L575) | No DDL rule requires `APPROVED` to have its exact authorization or makes approval state/event/outbox writes atomic. Runtime transaction and exact snapshot validation are missing. `approval_events` has no simple approval FK because SQLite also stores kill-switch events with `approval_id='kill_switch'`; PostgreSQL does not otherwise validate that a non-sentinel ID exists. |
+| 2. Authorization uniqueness and expiry | **PARTIAL** | SQLite has unique `(principal_id, scope_id, intent_id, operation_id)`; claim checks issuer, full `binds_to` intent, issued status, and `issued_at <= now < expires_at`, then conditionally consumes in the claim transaction. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L265-L279) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L520-L612) [schema/payment.py](../src/agentsentinel/schema/payment.py#L107-L166) | `payment_authorizations` has the same logical-identity unique key, unique `operation_id`, FK to approvals, status/closed-time checks, and `expires_at > issued_at`; `payment_operations.authorization_id` is unique. [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L113-L185) [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L187-L267) | The DB cannot enforce `now < expires_at` or equality of merchant/amount/currency/action/target against the trusted snapshot; those require repository validation. No FK from authorization `operation_id` is intentional because issuance can precede operation reservation. |
+| 3. Operation reservation and dispatch | **PARTIAL** | `BEGIN IMMEDIATE` serializes attempt/budget checks and reservation; fingerprint conflicts replay or reject. Claim and dispatch marker are separate transactions; the marker is a conditional single-row update before provider invocation. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L228-L240) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L397-L478) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L520-L650) [payment_gateway.py](../src/agentsentinel/payment_gateway.py#L326-L486) | `payment_operations` has PK, state/dispatch enums, claimed/dispatch-identity checks, fingerprint, unique authorization FK, and recovery indexes. [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L187-L267) [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L613-L626) | Schema does not implement conditional state transitions, atomic attempt/budget reservation, authorization consumption, or marker admission. Exact authorization binding still requires repository validation and concurrency tests. |
+| 4. Crash recovery and uncertain outcomes | **PARTIAL** | Targeted recovery checks fingerprint, staleness, state, and marker; it rejects `RESERVED/MAY_HAVE_DISPATCHED`, preserves terminal results, and never invokes the adapter. Trusted reconciliation validates attempt/idempotency/provider bindings and does not dispatch. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L712-L902) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L1122-L1205) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L1206-L1255) | Checks reject `RESERVED/MAY_HAVE_DISPATCHED` and require `MAY_HAVE_DISPATCHED` for `COMPLETED`/`UNCERTAIN`. [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L239-L259) | **Historical SQLite discrepancy — superseded by the Phase 2.4.1 follow-up below:** `recover_stale_operations()` previously mapped any stale `MAY_HAVE_DISPATCHED` row to `UNCERTAIN` without checking that the current state was `CLAIMED`; targeted recovery already rejected this pair. PostgreSQL still has no recovery/reconciliation transaction or verifier. |
+| 5. Idempotency and concurrent requests | **PARTIAL** | API idempotency uses PK `key_digest`, unique operation/intent IDs, fingerprint conflict, `BEGIN IMMEDIATE`, recovery lease expiry, and owner-conditional completion. [payment_api.py](../src/agentsentinel/payment_api.py#L176-L200) [payment_api.py](../src/agentsentinel/payment_api.py#L205-L285) [payment_api.py](../src/agentsentinel/payment_api.py#L286-L380) | Matching keys, lifecycle/lease checks, JSON columns, and state/lease index exist. [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L315-L362) | No PostgreSQL code performs fingerprint comparison, lease takeover, owner fencing, or the separate API/gateway recovery protocol. No FK is intentional because API idempotency and gateway operation commits are separate and operation rows may be absent during recovery. |
+| 6. Kill-switch consistency and version fencing | **PARTIAL** | Singleton key/enabled value are validated; switch state and approval event are written in one SQLite transaction. Claim and marker transactions recheck switch state while SQLite serializes writers. [approval_service.py](../src/agentsentinel/approval_service.py#L291-L328) [approval_service.py](../src/agentsentinel/approval_service.py#L843-L870) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L520-L650) | Singleton-key check, nonnegative `transition_version`, initial disabled row, trigger-enforced version increments, and singleton-delete protection are present. [p21_0001_initial_schema.py](../migrations/versions/p21_0001_initial_schema.py#L365-L418) | Event/outbox atomicity, row locking, and the kill-switch-first order remain runtime requirements. SQLite writes an event even for repeated same-state calls, while the PostgreSQL design specifies outbox events for actual state changes; this is an intentional semantic difference requiring caller policy. |
+| 7. Attempts and retry restrictions | **PARTIAL** | `(operation_id, trace_id)` is the attempt PK and `count > 0`; `SafetyLimits` applies per-operation/per-trace caps in reservation logic. A claimed/marked operation is not sent again on duplicate submission. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L39-L50) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L288-L291) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L397-L478) [payment_gateway.py](../src/agentsentinel/payment_gateway.py#L360-L376) | The attempt table has the composite PK, positive count, and trace index. [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L307-L312) [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L653-L656) | Attempt caps remain application/configuration rules. No attempt FK is intentional: SQLite increments the attempt row before operation insertion and can persist it when loop/budget guards block reservation. |
+| 8. Audit immutability and sequence allocation | **PARTIAL** | SQLite verifies the full chain, serializes writers with `BEGIN IMMEDIATE`, assigns `head + 1`, stores pending/current external checkpoint state, and commits event plus chain atomically. [payment_audit.py](../src/agentsentinel/observability/payment_audit.py#L319-L438) [payment_audit.py](../src/agentsentinel/observability/payment_audit.py#L439-L519) | PostgreSQL has event/chain/head tables, unique sequence/event/hash constraints, hash format checks, and UPDATE/DELETE-rejecting triggers. [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L453-L507) [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L692-L708) | No runtime `SELECT ... FOR UPDATE`, duplicate append, hash calculation, head advancement, or sidecar recovery exists. The schema cannot ensure the head equals the chain tail or that sequence is previous+1. Triggers are bypassable by sufficiently privileged DB owners; external checkpoint/tamper evidence remains necessary. PG chain has `event_id`, SQLite chain does not. SQLite duplicate comparison ignores `timestamp` and `duration_ms`; PostgreSQL design requires exact canonical-payload equality, safe only when retrying the same immutable outbox payload. [payment_audit.py](../src/agentsentinel/observability/payment_audit.py#L451-L467) |
+| 9. Outbox identity, dedupe, and leases | **MISSING at runtime; schema PARTIAL** | No SQLite outbox table/publisher exists. `PaymentTelemetryPublisher` is best-effort; it records failure and returns false rather than durably retrying. [payment_events.py](../src/agentsentinel/observability/payment_events.py#L109-L132) Gateway/approval telemetry is published after aggregate processing. [payment_gateway.py](../src/agentsentinel/payment_gateway.py#L260-L320) [approval_service.py](../src/agentsentinel/approval_service.py#L843-L870) | PostgreSQL has stable event/dedupe keys, immutable payload trigger, lease owner/expiry/generation, partial pending/expired indexes, and fencing checks. [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L509-L557) [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L673-L689) [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L711-L781) | No aggregate code inserts outbox rows; no `SKIP LOCKED` claimant, audit appender, or publisher/ack worker exists in `src/agentsentinel`. The design procedure exists only in documentation. Runtime parity is absent. DDL checks cannot prove a worker’s acknowledgement SQL included the expected owner/generation predicate. |
+| 10. Approval-event persistence | **PARTIAL** | Approval create/approve/reject/expire events are inserted in the state transaction. Kill-switch events use sentinel `approval_id='kill_switch'`; SQLite has no FK. [approval_service.py](../src/agentsentinel/approval_service.py#L282-L301) [approval_service.py](../src/agentsentinel/approval_service.py#L399-L520) [approval_service.py](../src/agentsentinel/approval_service.py#L612-L820) [approval_service.py](../src/agentsentinel/approval_service.py#L843-L870) | PostgreSQL has identity event ID, action/reason checks, and approval lookup index. [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L561-L575) [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L663-L667) | No FK is intentional for the kill-switch sentinel, but PostgreSQL also does not validate that non-sentinel approval IDs exist. No PostgreSQL transaction inserts these rows atomically with approvals or switch mutations. |
+| 11. Reconciliation evidence and ownership | **PARTIAL** | Manual Sandbox evidence binds one operation ID to merchant/amount/USD/order, constrains provider/status/error codes, and does not manufacture gateway operations. Trusted reconciliation validates evidence/provider/attempt bindings; `SQLiteReconciler` accepts only test or read-only Sandbox verifier types. [sandbox_evidence.py](../src/agentsentinel/sandbox_evidence.py#L14-L45) [sandbox_evidence.py](../src/agentsentinel/sandbox_evidence.py#L75-L95) [sandbox_evidence.py](../src/agentsentinel/sandbox_evidence.py#L111-L195) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L1122-L1255) | `sandbox_reconciliation_evidence` preserves the manual source/provider/status limits and USD minor-unit cap of 1000. [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L404-L449) | No operation FK is intentional for manual evidence. PostgreSQL has no trusted verifier, reconciliation owner, or state transition implementation; unresolved ownership remains open in the design. |
+| 12. Integer money and currency | **INTENTIONAL representation difference; enforcement PARTIAL** | SQLite stores decimal text without SQL range checks; `Money` parses exact `Decimal`, rejects floats, bounds amounts at 999,999,999, and enforces USD/EUR two digits and JPY zero digits. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L247-L279) [approval_service.py](../src/agentsentinel/approval_service.py#L241-L280) [schema/payment.py](../src/agentsentinel/schema/payment.py#L26-L66) | PostgreSQL uses `BIGINT amount_minor`, checks the same USD/EUR/JPY ranges, and constrains Sandbox evidence to USD 1..1000 minor units. [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L20-L31) [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L53-L109) [p21_0001_initial_schema.py](../src/agentsentinel/migrations/versions/p21_0001_initial_schema.py#L404-L449) | The representation change is intentional. Range/currency checks align after exact conversion, but no PostgreSQL runtime parser/converter exists; adapters must reject excess precision/overflow and never round. |
+
+## Critical Safety Review
+
+1. **At-most-one locally admitted dispatch attempt — SQLite verified at application boundary; PostgreSQL missing at runtime.** SQLite’s conditional `NOT_DISPATCHED -> MAY_HAVE_DISPATCHED` update occurs before adapter invocation, and duplicate claims do not reach the adapter. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L614-L650) [payment_gateway.py](../src/agentsentinel/payment_gateway.py#L420-L486) Tests cover concurrent duplicate submission and recovery. [test_payment_gateway.py](../tests/unit/test_payment_gateway.py#L214-L250) [test_day13_reliability.py](../tests/unit/test_day13_reliability.py#L269-L296)
+2. **No automatic resubmission after uncertain dispatch — SQLite verified; PostgreSQL missing at runtime.** A persisted `CLAIMED` row replays as uncertain; recovery after a marker never calls the adapter. [payment_gateway.py](../src/agentsentinel/payment_gateway.py#L360-L376) [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L712-L902) Tests cover timeout and marker-crash recovery. [test_payment_gateway.py](../tests/unit/test_payment_gateway.py#L252-L285) [test_payment_recovery.py](../tests/unit/test_payment_recovery.py#L482-L548)
+3. **Historical SQLite bulk-recovery finding — superseded by the Phase 2.4.1 follow-up below.** At the time of this review, `RESERVED/MAY_HAVE_DISPATCHED` could be normalized to `UNCERTAIN` by bulk recovery, and a bulk-worker regression test was missing. The correction and reported validation are recorded in the follow-up addendum.
+4. **Trusted reconciliation — SQLite application enforcement exists; PostgreSQL missing.** Reconciliation checks provider mode, operation fingerprint, attempt/idempotency IDs, dispatch marker, provider order/capture IDs, and conclusive no-payment evidence; the reconciler cannot invoke the payment adapter. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L1122-L1255)
+5. **Stale outbox worker fencing — schema support exists; publisher enforcement is missing.** The outbox trigger rejects generation regressions, requires a new generation for lease acquisition, and checks current stored owner/generation/expiry on `published_at`; however, only runtime acknowledgement SQL with the expected claim generation/owner can prove a stale worker did not acknowledge. No publisher exists.
+6. **Audit immutability and duplicate publication — partial.** PostgreSQL triggers reject event/chain mutation and immutable outbox payload edits. They do not prove the audit head matches the chain, and privileged owners can disable/bypass triggers. SQLite’s sidecar/full-chain checks are separate application behavior; PostgreSQL append/checkpoint code does not exist.
+7. **Concurrent sequence allocation — SQLite verified; PostgreSQL runtime unverified.** SQLite serializes append with `BEGIN IMMEDIATE`; PostgreSQL has a unique sequence key and head row, but only a row-locking append algorithm ensures next-sequence allocation and head advancement are atomic.
+8. **Reservation and API idempotency atomicity — deliberately separate in SQLite; PostgreSQL application behavior missing.** SQLite API idempotency and gateway operation state use separate transactions with replay/lease recovery, not one cross-store transaction. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L397-L478) [payment_api.py](../src/agentsentinel/payment_api.py#L205-L380) PostgreSQL schema constraints do not implement this workflow.
+
+## Phase 2.3 Schema-Hardening Addendum
+
+This addendum supersedes the matrix's original Phase 2.1 descriptions for the
+following concerns:
+
+- **Audit chain/head:** `p23_0002` guards head deletion/update, requires each
+  head advance to match the next event/chain row, checks deferred
+  event/chain/head counts, protects protected tables from `TRUNCATE`, and
+  makes `payment_operation_events` and `approval_events` append-only.
+  Migration preflight recomputes every audit-record hash from canonical event
+  content and checks contiguous sequence numbers, event/chain payload
+  correspondence, and head/tail equality. This is migration-time validation,
+  not a runtime audit repository or continuous cryptographic monitor.
+- **Outbox:** inserts must start unpublished and unleased. Existing immutable
+  identity/payload checks, generation fencing, and acknowledgement conditions
+  remain in `p21_0001`. Published rows cannot be reclaimed under those
+  row-level rules. The runtime role receives no DML; the migration owner and
+  superuser remain trusted and can disable triggers.
+- **Catalog preflight:** after the hardening revision is applied, the recorded
+  schema fingerprint covers column types/nullability/defaults, constraints
+  and actions, index definitions and predicates, trigger definitions/functions/
+  timing/events/enabled state, and sequence definitions. Formatting whitespace
+  and comments in SQL definitions are normalized; semantic rewrite/AST
+  equivalence is not attempted. The exact pre-hardening `p21_0001` catalog
+  fingerprint is also checked before upgrading that revision.
+- **Authorization identity:** a composite FK binds
+  `payment_operations(authorization_id, operation_id)` to the authorization's
+  matching pair. Application-level exact-intent validation remains required.
+- **Role boundary:** the migration owner and runtime group are distinct
+  `NOLOGIN` roles. The runtime group has schema `USAGE` only in this phase and
+  no table, truncate, trigger, or sequence privileges; future repository
+  grants are not yet designed. See
+  [POSTGRESQL_ROLE_SETUP.md](./POSTGRESQL_ROLE_SETUP.md). These protections do
+  not claim to constrain a trusted database owner or superuser.
+- **Sandbox money exception:** manual Sandbox evidence intentionally remains
+  USD $0.01–$10.00 (`amount_minor` 1..1000), matching the existing SQLite
+  validator. It is narrower than the general `Money` range by design and does
+  not change SQLite or general payment limits.
+
+## Intentional Differences
+
+- SQLite decimal text becomes PostgreSQL integer minor units; both target the `Money` allowlist/range, but a future adapter must implement exact Decimal conversion.
+- PostgreSQL approval snapshots, API request JSON, and audit-event JSON enforce integer `amount_minor` plus currency; legacy decimal JSON is rejected rather than retained as a second monetary representation.
+- PostgreSQL adds `payment_audit_head`, stable event IDs in chain rows, append-only triggers, and `payment_audit_outbox`; these have no SQLite table equivalents.
+- PostgreSQL protects the kill-switch and audit-head singleton rows from deletion and enforces exact kill-switch transition-version increments.
+- `payment_authorizations.operation_id`, `payment_approvals.operation_id`, API idempotency operation IDs, and attempt counts have no universal FK to operations because existing transaction/order behavior permits rows before or without an operation. [POSTGRESQL_PERSISTENCE_DESIGN.md](POSTGRESQL_PERSISTENCE_DESIGN.md#L179-L192)
+- Audit event/chain tables have no FK graph by design; the chain is verified by IDs/hashes and an external checkpoint.
+- `approval_events` contains approval records and the kill-switch sentinel; a plain FK to approvals would reject existing switch events.
+- Evaluator records are separate public-demo infrastructure, not payment authority.
+- `TraceCollector` persists redacted trace/rejection JSONL under `data/collected/`; those files have no table in this payment schema. Its payment-event publication delegates to the best-effort publisher. Treat trace/rejection JSONL as out of scope unless a separate telemetry migration is approved. [collector.py](../src/agentsentinel/observability/collector.py#L37-L91) [collector.py](../src/agentsentinel/observability/collector.py#L92-L150)
+- SQLite schema evolution uses inline `PRAGMA table_info` and conditional `ALTER TABLE` without migration history; PostgreSQL uses Alembic revisions. This is a migration-mechanism difference, not persistence parity. [payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L241-L344) [approval_service.py](../src/agentsentinel/approval_service.py#L232-L340) [payment_api.py](../src/agentsentinel/payment_api.py#L176-L201) [env.py](../migrations/env.py#L63-L131)
+- SQLite duplicate audit comparison ignores `timestamp` and `duration_ms`; PostgreSQL design requires exact canonical-payload equality. That is safe for outbox retries only when the stored immutable payload is reused. [payment_audit.py](../src/agentsentinel/observability/payment_audit.py#L451-L467) [POSTGRESQL_PERSISTENCE_DESIGN.md](POSTGRESQL_PERSISTENCE_DESIGN.md#L400-L413)
+
+## Ranked Recommendations
+
+1. **Historical P0 — Superseded by the Phase 2.4.1 follow-up below.** Fix and test SQLite bulk recovery’s `RESERVED/MAY_HAVE_DISPATCHED` handling to match targeted recovery’s fail-closed behavior before relying on SQLite as the parity oracle.
+2. **P0 — Keep PostgreSQL payment execution disabled until repository transactions exist.** Implement and concurrency-test reservation, exact authorization claim, kill-switch serialization, dispatch marker, finish, recovery, and reconciliation. The schema alone is not an execution safety boundary.
+3. **P0 — Implement transactional outbox writes and a publisher.** Insert outbox intents in the same aggregate transaction for every mandatory event (including both kill-switch directions); implement `SKIP LOCKED` claim, exact generation/owner acknowledgement, stable-ID append dedupe, unknown-commit inspection, and crash recovery.
+4. **P1 — Close remaining cross-row constraints where appropriate.** The schema now enforces unique operation-to-authorization linkage, required claim/dispatch identifiers, kill-switch version increments, and singleton preservation. Consider terminal-result presence and valid non-sentinel `approval_events.approval_id`; keep exact-intent validation in trusted repository code.
+5. **P1 — Implement audit-head and checkpoint integrity procedures.** Serialize append on the head row, verify duplicate event and chain record before allocating sequence, update event/chain/head atomically, reconcile external sidecar state after unknown commits, and test tamper/reorder/missing-row failures.
+6. **P2 — Define migration revision immutability/checksum policy and deployment ownership.** Alembic records revision IDs and rejects unknown revisions, but does not checksum applied revision source. Decide audit database/schema placement, sidecar ownership, backup/RPO/RTO, and unresolved reconciliation ownership before production planning.
+
+## Implementation Order
+
+1. **Completed:** Correct the SQLite bulk recovery mismatch and add the malformed-state regression test; see the Phase 2.4.1 follow-up below.
+2. Complete migration revision immutability policy and remaining schema constraints before runtime use.
+3. Implement PostgreSQL operation/approval/authorization repositories with the approved lock order and exact-intent validation.
+4. Add aggregate-transaction outbox insertion for operation, approval/authorization, kill-switch, recovery, and reconciliation transitions.
+5. Add the independently locked audit publisher and durable duplicate/checkpoint recovery.
+6. Run cross-backend transaction, concurrency, crash, money, and migration-parity suites before enabling any PostgreSQL runtime path.
+
+## Tests Required Before Runtime
+
+- Concurrent duplicate operation reservation, fingerprint conflict, API key replay, expired API lease takeover, and stale-owner completion.
+- Concurrent authorization claim and issuance conflict; exact binding, expiry, revoke/consume, and approval state/event atomicity.
+- Kill-switch activation/deactivation racing claim and marker creation; confirm claim alone does not dispatch and only one marker admits the adapter.
+- All operation/dispatch state pairs, including targeted and bulk `RESERVED/MAY_HAVE_DISPATCHED`, terminal immutability, recovery crash points, and no redispatch after uncertainty.
+- Trusted reconciliation for completed/no-payment/still-uncertain outcomes, exact attempt/order/capture binding, no-payment evidence, and no adapter invocation.
+- Audit chain concurrent append order, duplicate stable event, same ID/different payload, orphan event/chain rows, hash tampering, head mismatch, and sidecar crash before/after DB commit.
+- Outbox atomic insertion for every mandatory aggregate transition; two publishers using `SKIP LOCKED`; lease expiry/generation fencing; stale acknowledgement; duplicate audit append; unknown append/ack commits; immutable/redacted payload.
+- Money minimum/maximum per currency, excess precision, unsupported currency, integer overflow, and exact Decimal-to-minor conversion without rounding.
+- Alembic empty schema, history/re-run, constraints/indexes, invalid rows, transactional failure, unknown/inconsistent revision state, and proof that application startup does not invoke migrations.
+
+## Validation Evidence
+
+- Relevant existing SQLite payment and approval suites: **328 passed**. These were local tests; no real provider was called.
+- PostgreSQL migration integration suite: **32 passed** against PostgreSQL 18.7 in a newly initialized disposable cluster and generated isolated schemas. The existing `agentsentinel` database was not used.
+- No PostgreSQL payment repository, publisher runtime, data migration, or cutover was tested or implemented by this audit.
+
+## Phase 2.4.1 Follow-up — SQLite Bulk Recovery Correction (2026-12-01)
+
+The historical discrepancy above involved a stale `RESERVED/MAY_HAVE_DISPATCHED`
+operation. Bulk recovery now rejects that invalid combination with
+`StoreUnavailable` before changing the operation or emitting a recovery event.
+The exception leaves the `_write()` transaction through its rollback path, so
+the operation and recovery-event table remain unchanged. The regression matrix
+covers this invalid combination and all three valid combinations:
+`RESERVED/NOT_DISPATCHED`, `CLAIMED/NOT_DISPATCHED`, and
+`CLAIMED/MAY_HAVE_DISPATCHED`. Targeted recovery continues to reject
+`RESERVED/MAY_HAVE_DISPATCHED`; no automatic provider redispatch was introduced.
+
+This correction is source-verified in
+[payment_sqlite.py](../src/agentsentinel/payment_sqlite.py#L903-L953) and
+[test_payment_recovery.py](../tests/unit/test_payment_recovery.py#L688-L755).
+Previously reported validation results (not rerun for this documentation
+correction) were:
+
+- Recovery suite: **44 passed**.
+- SQLite and persistence-contract suites: **37 passed**.
+- Payment integration suite: **20 passed**, with **1 existing deprecation
+  warning**.
+
+This SQLite correction does not implement PostgreSQL runtime recovery and does
+not establish PostgreSQL runtime parity. PostgreSQL recovery and reconciliation
+remain runtime implementation and validation work.

@@ -924,6 +924,13 @@ class SQLitePaymentStore:
                     operation_id = str(row["operation_id"])
                     if row["dispatch_state"] not in {"NOT_DISPATCHED", "MAY_HAVE_DISPATCHED"}:
                         raise StoreUnavailable("operation dispatch state unavailable")
+                    if (
+                        row["state"] == "RESERVED"
+                        and row["dispatch_state"] == "MAY_HAVE_DISPATCHED"
+                    ):
+                        raise StoreUnavailable(
+                            "invalid operation state/dispatch combination"
+                        )
                     if row["dispatch_state"] == "MAY_HAVE_DISPATCHED":
                         result = GatewayResult(
                             operation_id=operation_id,

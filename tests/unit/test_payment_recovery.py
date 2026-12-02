@@ -685,6 +685,87 @@ def test_two_recovery_workers_mark_dispatched_operation_uncertain_once(tmp_path)
     )
 
 
+@pytest.mark.parametrize(
+    ("state", "dispatch_state", "expected"),
+    [
+        pytest.param(
+            "RESERVED",
+            "NOT_DISPATCHED",
+            ("REJECTED", "NOT_DISPATCHED"),
+            id="reserved-not-dispatched",
+        ),
+        pytest.param(
+            "CLAIMED",
+            "NOT_DISPATCHED",
+            ("REJECTED", "NOT_DISPATCHED"),
+            id="claimed-not-dispatched",
+        ),
+        pytest.param(
+            "CLAIMED",
+            "MAY_HAVE_DISPATCHED",
+            ("UNCERTAIN", "MAY_HAVE_DISPATCHED"),
+            id="claimed-may-have-dispatched",
+        ),
+        pytest.param(
+            "RESERVED",
+            "MAY_HAVE_DISPATCHED",
+            None,
+            id="reserved-may-have-dispatched",
+        ),
+    ],
+)
+def test_bulk_recovery_validates_operation_state_dispatch_pair(
+    tmp_path, state, dispatch_state, expected
+):
+    db = tmp_path / f"bulk_{state.lower()}_{dispatch_state.lower()}.sqlite"
+    request = make_intent()
+    seed_authorization(db, request)
+    repository = payment_store(db)
+    fingerprint = _fingerprint(request, CONTEXT)
+
+    if state == "CLAIMED":
+        reserve_and_claim(
+            repository,
+            request,
+            mark_dispatched=dispatch_state == "MAY_HAVE_DISPATCHED",
+        )
+    else:
+        repository.reserve_intent(request, CONTEXT, fingerprint)
+        if dispatch_state == "MAY_HAVE_DISPATCHED":
+            with sqlite3.connect(db) as connection:
+                connection.execute(
+                    "UPDATE operations SET dispatch_state=? WHERE operation_id=?",
+                    (dispatch_state, request.operation_id),
+                )
+
+    before = row_state(db, request.operation_id)
+    worker = PaymentRecoveryWorker(repository, stale_after=timedelta(0))
+
+    if expected is None:
+        with pytest.raises(
+            StoreUnavailable,
+            match="invalid operation state/dispatch combination",
+        ):
+            worker.run_once()
+        assert row_state(db, request.operation_id) == before
+        assert recovery_events(db, request.operation_id) == []
+        return
+
+    report = worker.run_once()
+
+    assert report.scanned == 1
+    assert row_state(db, request.operation_id) == expected
+    events = recovery_events(db, request.operation_id)
+    assert len(events) == 1
+    assert events[0][:3] == (state, expected[0], "recovery")
+    if expected[0] == "UNCERTAIN":
+        assert report.marked_uncertain == 1
+        assert report.recovered_not_dispatched == 0
+    else:
+        assert report.recovered_not_dispatched == 1
+        assert report.marked_uncertain == 0
+
+
 def test_two_recovery_workers_atomically_process_one_operation_once(tmp_path):
     db = tmp_path / "recovery.sqlite"
     request = make_intent()
