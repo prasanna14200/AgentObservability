@@ -129,7 +129,9 @@ The sidecar is separate from the database transaction; crash recovery reconciles
 
 **VERIFIED:** [payment_audit.py](../src/agentsentinel/observability/payment_audit.py#L440-L516)
 
-The audit append is idempotent by `event_id`: an existing matching canonical event is reported as a duplicate, while a conflicting payload for that ID fails [payment_audit.py](../src/agentsentinel/observability/payment_audit.py#L451-L467). This is **VERIFIED SQLite behavior**; PostgreSQL must preserve the stable-ID/payload-conflict rule.
+**VERIFIED SQLite behavior:** append verifies the hash chain and checkpoint, then requires a one-to-one match between `payment_events` and chain records, including unique embedded event IDs and exact stored canonical-payload equality. A matching existing event ID returns `"duplicate"` only after this pair validation; incoming retries may still differ in `timestamp` and `duration_ms`, which are ignored when comparing the request with its stored event. Missing, orphaned, duplicated, or mismatched records fail closed. See [payment_audit.py](../src/agentsentinel/observability/payment_audit.py#L319-L545).
+
+**PROPOSED PostgreSQL runtime behavior (not implemented):** preserve stable-ID idempotency and fail closed on partial or conflicting event/chain records using the locked-head protocol in section 3.8. The schema constraints and migration preflight do not implement a PostgreSQL runtime append repository.
 
 ## 3. PostgreSQL table design
 

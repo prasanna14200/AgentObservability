@@ -95,10 +95,17 @@ class PaymentAuditChain:
                         if chain.anchor_path.exists():
                             chain._recover_checkpoint(conn)
                         else:
-                            head, verification = chain._database_head(conn)
+                            head, verification, chain_rows = chain._database_head(conn)
                             if not verification.valid or head[0] == 0:
                                 raise PaymentAuditUnavailable(
                                     "legacy payment audit chain cannot be anchored"
+                                )
+                            verification = chain._verify_event_pairs(
+                                conn, chain_rows
+                            )
+                            if not verification.valid:
+                                raise PaymentAuditUnavailable(
+                                    "legacy payment audit event records cannot be anchored"
                                 )
                             chain._write_anchor(chain._state(head))
                         conn.execute("COMMIT")
@@ -194,7 +201,7 @@ class PaymentAuditChain:
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         if not self.anchor_path.exists():
-                            head, verification = self._database_head(conn)
+                            head, verification, chain_rows = self._database_head(conn)
                             if not verification.valid:
                                 raise PaymentAuditUnavailable(
                                     "legacy payment audit chain is invalid"
@@ -202,6 +209,13 @@ class PaymentAuditChain:
                             if head[0] != 0 or had_audit_table:
                                 raise PaymentAuditUnavailable(
                                     "payment audit checkpoint missing; explicit legacy migration required"
+                                )
+                            verification = self._verify_event_pairs(
+                                conn, chain_rows
+                            )
+                            if not verification.valid:
+                                raise PaymentAuditUnavailable(
+                                    "payment audit event records are invalid"
                                 )
                             self._write_anchor(self._state(head))
                         else:
@@ -318,6 +332,7 @@ class PaymentAuditChain:
 
     def _verify_rows(self, rows: list[sqlite3.Row]) -> PaymentAuditVerification:
         previous_hash = ZERO_HASH
+        seen_event_ids: set[str] = set()
         for expected_sequence, row in enumerate(rows, start=1):
             sequence_value = row["sequence_number"]
             if type(sequence_value) is not int:
@@ -355,6 +370,11 @@ class PaymentAuditChain:
                 event = PaymentTelemetryEvent.model_validate(parsed_event)
             except (json.JSONDecodeError, ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
                 return PaymentAuditVerification(False, expected_sequence - 1, sequence, "INVALID_EVENT")
+            if event.event_id in seen_event_ids:
+                return PaymentAuditVerification(
+                    False, expected_sequence - 1, sequence, "DUPLICATE_EVENT_ID"
+                )
+            seen_event_ids.add(event.event_id)
 
             try:
                 recorded_timestamp = datetime.fromisoformat(row["event_timestamp"])
@@ -401,21 +421,76 @@ class PaymentAuditChain:
 
     def _database_head(
         self, conn: sqlite3.Connection
-    ) -> tuple[tuple[int, str], PaymentAuditVerification]:
+    ) -> tuple[tuple[int, str], PaymentAuditVerification, list[sqlite3.Row]]:
         rows = conn.execute(
             "SELECT sequence_number,previous_record_hash,canonical_event,event_timestamp,"
             "event_type,actor_role,record_id,current_record_hash "
             "FROM payment_audit_chain ORDER BY sequence_number"
         ).fetchall()
         verification = self._verify_rows(rows)
-        if not verification.valid or not rows:
-            return (0, ZERO_HASH), verification
+        if not verification.valid:
+            return (0, ZERO_HASH), verification, rows
+        if not rows:
+            return (0, ZERO_HASH), verification, rows
         head = (rows[-1]["sequence_number"], rows[-1]["current_record_hash"])
-        return head, verification
+        return head, verification, rows
 
-    def _recover_checkpoint(self, conn: sqlite3.Connection) -> None:
+    def _verify_event_pairs(
+        self, conn: sqlite3.Connection, chain_rows: list[sqlite3.Row]
+    ) -> PaymentAuditVerification:
+        event_rows = conn.execute(
+            "SELECT event_id,canonical_event FROM payment_events ORDER BY event_id"
+        ).fetchall()
+        if len(event_rows) != len(chain_rows):
+            return PaymentAuditVerification(
+                False,
+                min(len(event_rows), len(chain_rows)),
+                min(len(event_rows), len(chain_rows)) + 1,
+                "EVENT_PAIR_MISMATCH",
+            )
+
+        events_by_id: dict[str, str] = {}
+        for row in event_rows:
+            event_id = row["event_id"]
+            canonical_event = row["canonical_event"]
+            if (
+                type(event_id) is not str
+                or type(canonical_event) is not str
+                or event_id in events_by_id
+            ):
+                return PaymentAuditVerification(
+                    False, 0, 1, "EVENT_PAIR_MISMATCH"
+                )
+            events_by_id[event_id] = canonical_event
+
+        chain_event_ids: set[str] = set()
+        for row in chain_rows:
+            sequence = row["sequence_number"]
+            try:
+                event_id = json.loads(row["canonical_event"])["event_id"]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                return PaymentAuditVerification(
+                    False, sequence - 1, sequence, "EVENT_PAIR_MISMATCH"
+                )
+            if (
+                type(event_id) is not str
+                or event_id in chain_event_ids
+                or events_by_id.get(event_id) != row["canonical_event"]
+            ):
+                return PaymentAuditVerification(
+                    False, sequence - 1, sequence, "EVENT_PAIR_MISMATCH"
+                )
+            chain_event_ids.add(event_id)
+
+        if len(chain_event_ids) != len(events_by_id):
+            return PaymentAuditVerification(
+                False, len(chain_rows), len(chain_rows) + 1, "EVENT_PAIR_MISMATCH"
+            )
+        return PaymentAuditVerification(True, len(chain_rows))
+
+    def _recover_checkpoint(self, conn: sqlite3.Connection) -> tuple[int, str]:
         state = self._read_anchor()
-        head, verification = self._database_head(conn)
+        head, verification, chain_rows = self._database_head(conn)
         if not verification.valid:
             raise PaymentAuditUnavailable("payment audit chain invalid")
         current = (int(state["sequence"]), str(state["record_hash"]))
@@ -428,13 +503,20 @@ class PaymentAuditChain:
         if pending is None:
             if head != current:
                 raise PaymentAuditUnavailable("payment audit checkpoint mismatch")
-            return
-        if head == current:
-            self._write_anchor(self._state(current))
+            recovered = current
+        elif head == current:
+            recovered = current
         elif head == pending:
-            self._write_anchor(self._state(pending))
+            recovered = pending
         else:
             raise PaymentAuditUnavailable("payment audit interrupted checkpoint mismatch")
+
+        verification = self._verify_event_pairs(conn, chain_rows)
+        if not verification.valid:
+            raise PaymentAuditUnavailable("payment audit event records invalid")
+        if pending is not None:
+            self._write_anchor(self._state(recovered))
+        return head
 
     def append(self, event: PaymentTelemetryEvent) -> Literal["appended", "duplicate"]:
         if self.read_only:
@@ -446,7 +528,7 @@ class PaymentAuditChain:
                 with closing(self._connect()) as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     try:
-                        self._recover_checkpoint(conn)
+                        head = self._recover_checkpoint(conn)
                         existing = conn.execute(
                             "SELECT canonical_event FROM payment_events WHERE event_id=?",
                             (event.event_id,),
@@ -461,12 +543,6 @@ class PaymentAuditChain:
                                 raise PaymentAuditUnavailable("payment event identifier conflict")
                             conn.execute("COMMIT")
                             return "duplicate"
-                        head, verification = self._database_head(conn)
-                        if not verification.valid:
-                            raise PaymentAuditUnavailable("payment audit chain invalid")
-                        anchor = self._read_anchor()
-                        if head != (int(anchor["sequence"]), str(anchor["record_hash"])):
-                            raise PaymentAuditUnavailable("payment audit checkpoint mismatch")
                         last = conn.execute(
                             "SELECT current_record_hash FROM payment_audit_chain "
                             "ORDER BY sequence_number DESC LIMIT 1"
@@ -533,7 +609,7 @@ class PaymentAuditChain:
                         state = self._read_anchor()
                         if state["pending"] is not None:
                             raise PaymentAuditUnavailable("payment audit checkpoint recovery required")
-                        head, verification = self._database_head(conn)
+                        head, verification, chain_rows = self._database_head(conn)
                         if verification.valid:
                             expected = (int(state["sequence"]), str(state["record_hash"]))
                             if head != expected:
@@ -542,6 +618,10 @@ class PaymentAuditChain:
                                     verification.records_checked,
                                     head[0] + 1,
                                     "CHECKPOINT_MISMATCH",
+                                )
+                            else:
+                                verification = self._verify_event_pairs(
+                                    conn, chain_rows
                                 )
                         yield conn, verification
                     finally:

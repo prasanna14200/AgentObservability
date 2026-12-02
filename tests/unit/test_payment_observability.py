@@ -57,6 +57,19 @@ def make_event(
     ).model_copy(update={"event_id": event_id})
 
 
+def audit_storage_state(chain: PaymentAuditChain):
+    with sqlite3.connect(chain.path) as conn:
+        events = conn.execute(
+            "SELECT event_id,canonical_event,inserted_at FROM payment_events ORDER BY event_id"
+        ).fetchall()
+        records = conn.execute(
+            "SELECT sequence_number,previous_record_hash,canonical_event,event_timestamp,"
+            "event_type,actor_role,record_id,current_record_hash "
+            "FROM payment_audit_chain ORDER BY sequence_number"
+        ).fetchall()
+    return events, records, chain.anchor_path.read_bytes()
+
+
 class CountingAdapter(TestOnlyAdapter):
     def __init__(self) -> None:
         self.calls = 0
@@ -133,11 +146,119 @@ def test_payment_event_schema_and_collector_reject_sensitive_fields(tmp_path):
 def test_duplicate_telemetry_event_is_idempotent(tmp_path):
     chain = PaymentAuditChain(tmp_path / "telemetry.sqlite")
     first = make_event()
-    later = first.model_copy(update={"timestamp": datetime(2026, 10, 28, 12, 1, tzinfo=timezone.utc)})
     assert chain.append(first) == "appended"
-    assert chain.append(later) == "duplicate"
+    assert chain.append(first) == "duplicate"
     assert chain.record_count() == 1
     assert chain.verify().valid
+    with sqlite3.connect(chain.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM payment_events").fetchone()[0] == 1
+
+
+def test_duplicate_telemetry_event_ignores_timestamp_and_duration(tmp_path):
+    chain = PaymentAuditChain(tmp_path / "telemetry.sqlite")
+    first = make_event()
+    retry = first.model_copy(
+        update={
+            "timestamp": datetime(2026, 10, 28, 12, 1, tzinfo=timezone.utc),
+            "duration_ms": 1.5,
+        }
+    )
+
+    assert chain.append(first) == "appended"
+    assert chain.append(retry) == "duplicate"
+    assert chain.record_count() == 1
+    assert chain.verify().valid
+
+
+def test_audit_orphan_event_row_fails_closed_without_repair(tmp_path):
+    chain = PaymentAuditChain(tmp_path / "orphan_event.sqlite")
+    event = make_event("evt_orphan_event")
+    canonical_event = chain.canonical_json(event.model_dump(mode="json"))
+    with sqlite3.connect(chain.path) as conn:
+        conn.execute(
+            "INSERT INTO payment_events(event_id,canonical_event,inserted_at) VALUES(?,?,?)",
+            (event.event_id, canonical_event, event.timestamp.isoformat()),
+        )
+
+    before = audit_storage_state(chain)
+    with pytest.raises(PaymentAuditUnavailable):
+        chain.append(event)
+    with pytest.raises(PaymentAuditUnavailable):
+        PaymentAuditChain(chain.path)
+
+    assert audit_storage_state(chain) == before
+    assert not chain.verify().valid
+
+
+def test_audit_orphan_chain_row_fails_closed_without_repair(tmp_path):
+    chain = PaymentAuditChain(tmp_path / "orphan_chain.sqlite")
+    event = make_event("evt_orphan_chain")
+    assert chain.append(event) == "appended"
+    with sqlite3.connect(chain.path) as conn:
+        conn.execute("DELETE FROM payment_events WHERE event_id=?", (event.event_id,))
+
+    before = audit_storage_state(chain)
+    with pytest.raises(PaymentAuditUnavailable):
+        chain.append(event)
+    with pytest.raises(PaymentAuditUnavailable):
+        PaymentAuditChain(chain.path)
+
+    assert audit_storage_state(chain) == before
+    assert not chain.verify().valid
+
+
+def test_audit_event_payload_mismatch_fails_closed_without_repair(tmp_path):
+    chain = PaymentAuditChain(tmp_path / "mismatched_pair.sqlite")
+    event = make_event("evt_mismatched_pair")
+    assert chain.append(event) == "appended"
+    with sqlite3.connect(chain.path) as conn:
+        payload = json.loads(
+            conn.execute(
+                "SELECT canonical_event FROM payment_events WHERE event_id=?",
+                (event.event_id,),
+            ).fetchone()[0]
+        )
+        payload["operation_id"] = "different_operation"
+        conn.execute(
+            "UPDATE payment_events SET canonical_event=? WHERE event_id=?",
+            (chain.canonical_json(payload), event.event_id),
+        )
+
+    before = audit_storage_state(chain)
+    with pytest.raises(PaymentAuditUnavailable):
+        chain.append(event)
+    with pytest.raises(PaymentAuditUnavailable):
+        PaymentAuditChain(chain.path)
+
+    assert audit_storage_state(chain) == before
+    assert not chain.verify().valid
+
+
+def test_duplicate_event_ids_in_chain_fail_closed_without_repair(tmp_path):
+    chain = PaymentAuditChain(tmp_path / "duplicate_chain_event_id.sqlite")
+    first = make_event("evt_duplicate_chain_id")
+    second = make_event("evt_other_chain_id")
+    assert chain.append(first) == "appended"
+    assert chain.append(second) == "appended"
+    with sqlite3.connect(chain.path) as conn:
+        first_payload = conn.execute(
+            "SELECT canonical_event FROM payment_audit_chain WHERE sequence_number=1"
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE payment_audit_chain SET canonical_event=? WHERE sequence_number=2",
+            (first_payload,),
+        )
+
+    before = audit_storage_state(chain)
+    verification = chain.verify()
+    assert not verification.valid
+    assert verification.reason_code == "DUPLICATE_EVENT_ID"
+    with pytest.raises(PaymentAuditUnavailable):
+        chain.append(first)
+    with pytest.raises(PaymentAuditUnavailable):
+        PaymentAuditChain(chain.path)
+
+    assert audit_storage_state(chain) == before
 
 
 def test_collector_failure_does_not_authorize_or_execute(tmp_path):
@@ -423,6 +544,45 @@ def test_audit_checkpoint_modification_fails_verification(tmp_path):
     assert result.reason_code == "CHECKPOINT_MISMATCH"
 
 
+@pytest.mark.parametrize("corruption", ["sequence", "hash", "head", "checkpoint"])
+def test_audit_append_rejects_corrupt_chain_or_checkpoint_without_repair(
+    tmp_path, corruption
+):
+    chain = PaymentAuditChain(tmp_path / f"corrupt_{corruption}.sqlite")
+    event = make_event(f"evt_corrupt_{corruption}")
+    assert chain.append(event) == "appended"
+
+    if corruption == "sequence":
+        with sqlite3.connect(chain.path) as conn:
+            conn.execute(
+                "UPDATE payment_audit_chain SET sequence_number=2 WHERE sequence_number=1"
+            )
+    elif corruption == "hash":
+        with sqlite3.connect(chain.path) as conn:
+            conn.execute(
+                "UPDATE payment_audit_chain SET previous_record_hash=? WHERE sequence_number=1",
+                ("1" * 64,),
+            )
+    elif corruption == "head":
+        with sqlite3.connect(chain.path) as conn:
+            conn.execute(
+                "UPDATE payment_audit_chain SET current_record_hash=? WHERE sequence_number=1",
+                ("0" * 64,),
+            )
+    else:
+        state = json.loads(chain.anchor_path.read_text(encoding="utf-8"))
+        state["record_hash"] = "0" * 64
+        chain.anchor_path.write_text(json.dumps(state), encoding="utf-8")
+
+    before = audit_storage_state(chain)
+    with pytest.raises(PaymentAuditUnavailable):
+        chain.append(event)
+    with pytest.raises(PaymentAuditUnavailable):
+        PaymentAuditChain(chain.path)
+
+    assert audit_storage_state(chain) == before
+
+
 def test_missing_checkpoint_does_not_silently_reanchor_existing_chain(tmp_path):
     db = tmp_path / "missing_anchor.sqlite"
     chain = PaymentAuditChain(db)
@@ -501,6 +661,21 @@ def test_concurrent_audit_append_has_unique_ordered_chain(tmp_path):
     assert results == ["appended"] * 20
     assert chain.record_count() == 20
     assert chain.verify().valid
+
+
+def test_concurrent_duplicate_audit_append_creates_one_pair(tmp_path):
+    chain = PaymentAuditChain(tmp_path / "concurrent_duplicate.sqlite")
+    event = make_event("evt_concurrent_duplicate")
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(chain.append, [event] * 20))
+
+    assert results.count("appended") == 1
+    assert results.count("duplicate") == 19
+    assert chain.record_count() == 1
+    assert chain.verify().valid
+    with sqlite3.connect(chain.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM payment_events").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM payment_audit_chain").fetchone()[0] == 1
 
 
 def test_legacy_audit_records_are_preserved_without_backfill(tmp_path):
