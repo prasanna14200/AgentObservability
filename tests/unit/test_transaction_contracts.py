@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from typing import get_type_hints
 from uuid import uuid4
 
 import pytest
@@ -56,7 +57,7 @@ class FakeTransaction:
         self._rollback_error = rollback_error
         self._on_closed = on_closed
         self.state = TransactionState.OPEN
-        self.unknown_stable_durable_identity: str | None = None
+        self.unknown_durable_resolution_key: str | None = None
         self.commit_calls = 0
         self.rollback_calls = 0
 
@@ -81,15 +82,15 @@ class FakeTransaction:
         self.require_open()
         self.commit_calls += 1
         if self._commit_error is not None:
-            self.unknown_stable_durable_identity = self._commit_error.stable_durable_identity
+            self.unknown_durable_resolution_key = (
+                self._commit_error.durable_resolution_key
+            )
             self._close(TransactionState.UNKNOWN)
             raise self._commit_error
         if self._commit_result == CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN:
-            self.unknown_stable_durable_identity = f"stable:{self.identity.transaction_id}"
             self._close(TransactionState.UNKNOWN)
             return CommitOutcome.commit_outcome_unknown(
                 self.identity,
-                stable_durable_identity=self.unknown_stable_durable_identity,
             )
         self._close(TransactionState.COMMITTED)
         return CommitOutcome.confirmed_commit(self.identity)
@@ -98,15 +99,15 @@ class FakeTransaction:
         self.require_open()
         self.rollback_calls += 1
         if self._rollback_error is not None:
-            self.unknown_stable_durable_identity = self._rollback_error.stable_durable_identity
+            self.unknown_durable_resolution_key = (
+                self._rollback_error.durable_resolution_key
+            )
             self._close(TransactionState.UNKNOWN)
             raise self._rollback_error
         if self._rollback_result == RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN:
-            self.unknown_stable_durable_identity = f"stable:rollback:{self.identity.transaction_id}"
             self._close(TransactionState.UNKNOWN)
             return RollbackOutcome.rollback_outcome_unknown(
                 self.identity,
-                stable_durable_identity=self.unknown_stable_durable_identity,
             )
         self._close(TransactionState.ROLLED_BACK)
         return RollbackOutcome.confirmed_rollback(self.identity)
@@ -168,12 +169,12 @@ class FakeUnitOfWork:
         if self._commit_error is not None:
             transaction._commit_error = CommitAttemptError(
                 transaction.identity,
-                stable_durable_identity=self._commit_error.stable_durable_identity,
+                durable_resolution_key=self._commit_error.durable_resolution_key,
             )
         if self._rollback_error is not None:
             transaction._rollback_error = RollbackAttemptError(
                 transaction.identity,
-                stable_durable_identity=self._rollback_error.stable_durable_identity,
+                durable_resolution_key=self._rollback_error.durable_resolution_key,
             )
         self.active_transaction = transaction
         return transaction
@@ -298,7 +299,7 @@ def test_explicit_rollback_failure_leaves_transaction_unresolved():
                 owner_id="owner:1",
                 intent=TransactionIntent.READ_WRITE,
             ),
-            stable_durable_identity="stable:rollback:tx-placeholder",
+            durable_resolution_key="fake-record:rollback:placeholder",
         ),
     )
     transaction = uow.begin()
@@ -306,7 +307,7 @@ def test_explicit_rollback_failure_leaves_transaction_unresolved():
     with pytest.raises(RollbackAttemptError) as raised:
         transaction.rollback()
 
-    assert raised.value.stable_durable_identity == "stable:rollback:tx-placeholder"
+    assert raised.value.durable_resolution_key == "fake-record:rollback:placeholder"
     assert raised.value.resolution_hint
     assert transaction.state == TransactionState.UNKNOWN
     assert uow.active_transaction is transaction
@@ -322,7 +323,7 @@ def test_unknown_rollback_outcome_prevents_new_transaction():
     outcome = transaction.rollback()
 
     assert outcome.kind == RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN
-    assert outcome.stable_durable_identity
+    assert outcome.durable_resolution_key is None
     assert transaction.state == TransactionState.UNKNOWN
     assert uow.active_transaction is transaction
     with pytest.raises(NestedTransactionError):
@@ -351,7 +352,7 @@ def test_body_exception_and_rollback_failure_preserves_both():
                 owner_id="owner:1",
                 intent=TransactionIntent.READ_WRITE,
             ),
-            stable_durable_identity="stable:rollback:tx-placeholder",
+            durable_resolution_key="fake-record:rollback:placeholder",
         ),
     )
 
@@ -404,7 +405,7 @@ def test_commit_exception_is_genuinely_unknown():
                 owner_id="owner:1",
                 intent=TransactionIntent.READ_WRITE,
             ),
-            stable_durable_identity="stable:operation:tx-placeholder",
+            durable_resolution_key="fake-record:operation:placeholder",
         ),
     )
     transaction = uow.begin()
@@ -413,9 +414,8 @@ def test_commit_exception_is_genuinely_unknown():
         transaction.commit()
 
     assert raised.value.transaction_identity == transaction.identity
-    assert raised.value.stable_durable_identity == "stable:operation:tx-placeholder"
-    assert "before any external side effect is repeated" in raised.value.resolution_hint
-    assert "resolve" in raised.value.resolution_hint.lower()
+    assert raised.value.durable_resolution_key == "fake-record:operation:placeholder"
+    assert "backend-specific trusted resolver" in raised.value.resolution_hint
     assert transaction.state == TransactionState.UNKNOWN
     assert uow.active_transaction is transaction
     assert transaction.commit_calls == 1
@@ -441,7 +441,7 @@ def test_unknown_rollback_remains_blocked_without_public_resolution():
         uow.begin()
 
 
-def test_commit_attempt_error_requires_stable_durable_identity():
+def test_unknown_errors_require_identity_but_not_resolution_key():
     identity = TransactionIdentity(
         transaction_id="tx-1",
         backend_identity="fake:a",
@@ -449,8 +449,17 @@ def test_commit_attempt_error_requires_stable_durable_identity():
         intent=TransactionIntent.READ_WRITE,
     )
 
-    with pytest.raises(TypeError):
-        CommitAttemptError(identity)
+    commit_error = CommitAttemptError(identity)
+    rollback_error = RollbackAttemptError(identity)
+
+    assert commit_error.transaction_identity is identity
+    assert commit_error.durable_resolution_key is None
+    assert rollback_error.transaction_identity is identity
+    assert rollback_error.durable_resolution_key is None
+    with pytest.raises(TransactionIdentityError):
+        CommitAttemptError(None)  # type: ignore[arg-type]
+    with pytest.raises(TransactionIdentityError):
+        RollbackAttemptError(None)  # type: ignore[arg-type]
 
 
 def test_confirmed_rollback_differs_from_unknown_commit():
@@ -656,9 +665,9 @@ def test_unknown_commit_outcome_never_confirms_commit():
     outcome = transaction.commit()
 
     assert outcome.kind == CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN
-    assert outcome.stable_durable_identity is not None
+    assert outcome.durable_resolution_key is None
     assert outcome.resolution_hint is not None
-    assert "stable durable identity" in outcome.resolution_hint
+    assert "backend-specific trusted resolver" in outcome.resolution_hint
     assert transaction.state == TransactionState.UNKNOWN
     assert uow.active_transaction is transaction
 
@@ -693,12 +702,34 @@ def test_commit_outcome_direct_construction_validates_invariants():
     unknown = CommitOutcome(
         kind=CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN,
         transaction_identity=identity,
-        stable_durable_identity="stable:outcome",
         resolution_hint=COMMIT_UNKNOWN_RESOLUTION_HINT,
     )
 
     assert committed.kind == CommitOutcomeKind.CONFIRMED_COMMIT
     assert unknown.kind == CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN
+    assert unknown.transaction_identity is identity
+    assert unknown.durable_resolution_key is None
+
+
+def test_unknown_commit_with_durable_resolution_key_keeps_it_as_locator():
+    identity = TransactionIdentity(
+        transaction_id="tx-outcome",
+        backend_identity="fake:a",
+        owner_id="owner:1",
+        intent=TransactionIntent.READ_WRITE,
+    )
+    lookup_key = "fake-record:operation-42"
+
+    outcome = CommitOutcome.commit_outcome_unknown(
+        identity,
+        durable_resolution_key=lookup_key,
+    )
+
+    assert outcome.transaction_identity is identity
+    assert outcome.durable_resolution_key == lookup_key
+    assert outcome.durable_resolution_key != identity.transaction_id
+    assert outcome.kind == CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN
+    assert "backend-specific trusted resolver" in outcome.resolution_hint
 
 
 def test_commit_outcome_direct_construction_rejects_invalid_metadata():
@@ -713,20 +744,20 @@ def test_commit_outcome_direct_construction_rejects_invalid_metadata():
         CommitOutcome(
             kind=CommitOutcomeKind.CONFIRMED_COMMIT,
             transaction_identity=identity,
-            stable_durable_identity="stable:contradictory",
+            durable_resolution_key="fake-record:contradictory",
         )
     with pytest.raises(TransactionOutcomeError):
         CommitOutcome(
             kind=CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN,
             transaction_identity=identity,
-            stable_durable_identity="",
+            durable_resolution_key="",
             resolution_hint="resolve",
         )
     with pytest.raises(TransactionOutcomeError):
         CommitOutcome(
             kind=CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN,
             transaction_identity=identity,
-            stable_durable_identity="stable:valid",
+            durable_resolution_key="fake-record:valid",
             resolution_hint="wrong hint",
         )
     with pytest.raises(TransactionOutcomeError):
@@ -738,7 +769,7 @@ def test_commit_outcome_direct_construction_rejects_invalid_metadata():
         CommitOutcome(
             kind=CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN,
             transaction_identity=object(),
-            stable_durable_identity="stable:valid",
+            durable_resolution_key="fake-record:valid",
             resolution_hint=COMMIT_UNKNOWN_RESOLUTION_HINT,
         )
     with pytest.raises(TransactionOutcomeError):
@@ -763,12 +794,39 @@ def test_rollback_outcome_direct_construction_validates_invariants():
     unknown = RollbackOutcome(
         kind=RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN,
         transaction_identity=identity,
-        stable_durable_identity="stable:rollback",
         resolution_hint=ROLLBACK_UNKNOWN_RESOLUTION_HINT,
     )
 
     assert rolled_back.kind == RollbackOutcomeKind.CONFIRMED_ROLLBACK
     assert unknown.kind == RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN
+    assert unknown.transaction_identity is identity
+    assert unknown.durable_resolution_key is None
+
+
+def test_outcome_transaction_identity_annotations_are_required():
+    assert get_type_hints(CommitOutcome)["transaction_identity"] is TransactionIdentity
+    assert get_type_hints(RollbackOutcome)["transaction_identity"] is TransactionIdentity
+
+
+def test_unknown_rollback_with_durable_resolution_key_keeps_it_as_locator():
+    identity = TransactionIdentity(
+        transaction_id="tx-outcome",
+        backend_identity="fake:a",
+        owner_id="owner:1",
+        intent=TransactionIntent.READ_WRITE,
+    )
+    lookup_key = "fake-record:rollback-42"
+
+    outcome = RollbackOutcome.rollback_outcome_unknown(
+        identity,
+        durable_resolution_key=lookup_key,
+    )
+
+    assert outcome.transaction_identity is identity
+    assert outcome.durable_resolution_key == lookup_key
+    assert outcome.durable_resolution_key != identity.transaction_id
+    assert outcome.kind == RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN
+    assert "backend-specific trusted resolver" in outcome.resolution_hint
 
 
 def test_rollback_outcome_direct_construction_rejects_invalid_metadata():
@@ -789,14 +847,14 @@ def test_rollback_outcome_direct_construction_rejects_invalid_metadata():
         RollbackOutcome(
             kind=RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN,
             transaction_identity=identity,
-            stable_durable_identity="",
+            durable_resolution_key="",
             resolution_hint="resolve",
         )
     with pytest.raises(TransactionOutcomeError):
         RollbackOutcome(
             kind=RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN,
             transaction_identity=identity,
-            stable_durable_identity="stable:valid",
+            durable_resolution_key="fake-record:valid",
             resolution_hint="wrong hint",
         )
     with pytest.raises(TransactionOutcomeError):
@@ -808,7 +866,7 @@ def test_rollback_outcome_direct_construction_rejects_invalid_metadata():
         RollbackOutcome(
             kind=RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN,
             transaction_identity=object(),
-            stable_durable_identity="stable:valid",
+            durable_resolution_key="fake-record:valid",
             resolution_hint=ROLLBACK_UNKNOWN_RESOLUTION_HINT,
         )
     with pytest.raises(TransactionOutcomeError):

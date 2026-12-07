@@ -70,16 +70,15 @@ class TransactionIdentity:
 class CommitOutcome:
     """Result of a transaction close attempt.
 
-    COMMIT_OUTCOME_UNKNOWN is never evidence that an external side effect may be
-    repeated. Callers must re-read durable state using a stable identity.
-    An UNKNOWN transaction cannot be resolved by this generic contract.
-    A future backend-specific trusted resolver must inspect authoritative
-    durable state before any confirmed lifecycle transition is supported.
+    COMMIT_OUTCOME_UNKNOWN is not evidence that an external side effect may be
+    repeated. A durable resolution key, when present, is only a lookup locator;
+    only a backend-specific trusted resolver may inspect authoritative state.
+    This generic contract cannot resolve UNKNOWN transactions.
     """
 
     kind: CommitOutcomeKind
-    transaction_identity: TransactionIdentity | None
-    stable_durable_identity: str | None = None
+    transaction_identity: TransactionIdentity
+    durable_resolution_key: str | None = None
     resolution_hint: str | None = None
 
     def __post_init__(self) -> None:
@@ -96,16 +95,19 @@ class CommitOutcome:
                 "transaction_identity must be a valid TransactionIdentity"
             )
         if self.kind == CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN:
-            if not isinstance(self.stable_durable_identity, str) or not self.stable_durable_identity.strip():
+            if self.durable_resolution_key is not None and (
+                not isinstance(self.durable_resolution_key, str)
+                or not self.durable_resolution_key.strip()
+            ):
                 raise TransactionOutcomeError(
-                    "unknown commit outcomes require a non-empty stable durable identity"
+                    "durable_resolution_key must be non-empty when provided"
                 )
             if self.resolution_hint != COMMIT_UNKNOWN_RESOLUTION_HINT:
                 raise TransactionOutcomeError(
                     "unknown commit outcomes require the safety resolution hint"
                 )
         elif self.kind == CommitOutcomeKind.CONFIRMED_COMMIT:
-            if self.stable_durable_identity is not None or self.resolution_hint is not None:
+            if self.durable_resolution_key is not None or self.resolution_hint is not None:
                 raise TransactionOutcomeError(
                     "confirmed commit or rollback outcomes cannot carry unknown-outcome metadata"
                 )
@@ -124,16 +126,19 @@ class CommitOutcome:
         cls,
         transaction_identity: TransactionIdentity,
         *,
-        stable_durable_identity: str,
+        durable_resolution_key: str | None = None,
     ) -> "CommitOutcome":
-        if not isinstance(stable_durable_identity, str) or not stable_durable_identity.strip():
+        if durable_resolution_key is not None and (
+            not isinstance(durable_resolution_key, str)
+            or not durable_resolution_key.strip()
+        ):
             raise TransactionIdentityError(
-                "stable_durable_identity must be non-empty"
+                "durable_resolution_key must be non-empty when provided"
             )
         return cls(
             CommitOutcomeKind.COMMIT_OUTCOME_UNKNOWN,
             transaction_identity,
-            stable_durable_identity=stable_durable_identity,
+            durable_resolution_key=durable_resolution_key,
             resolution_hint=COMMIT_UNKNOWN_RESOLUTION_HINT,
         )
 
@@ -143,13 +148,15 @@ class TransactionError(RuntimeError):
 
 
 COMMIT_UNKNOWN_RESOLUTION_HINT = (
-    "Resolve by reading durable state using the stable durable identity "
-    "before any external side effect is repeated."
+    "The commit outcome is unknown. A durable resolution key, if present, is "
+    "only a lookup locator for a backend-specific trusted resolver; no generic "
+    "resolution is supported."
 )
 
 ROLLBACK_UNKNOWN_RESOLUTION_HINT = (
-    "Resolve the rollback durably before reusing this transaction "
-    "or starting another transaction; do not silently reuse state."
+    "The rollback outcome is unknown. A durable resolution key, if present, is "
+    "only a lookup locator for a backend-specific trusted resolver; no generic "
+    "resolution is supported."
 )
 
 
@@ -165,44 +172,50 @@ class CommitAttemptError(TransactionError):
     """A commit attempt failed before its outcome could be confirmed.
 
     Implementations that lose confirmation must set the transaction state to
-    UNKNOWN and carry a stable durable identity for read-only resolution.
-    They must not raise this as a confirmed rollback.
+    UNKNOWN and retain its transaction identity. A durable resolution key is
+    optional and is only a lookup locator for a backend-specific trusted
+    resolver, not evidence of the outcome. They must not raise this as a
+    confirmed rollback.
     """
 
     def __init__(
         self,
         transaction_identity: TransactionIdentity,
         *,
-        stable_durable_identity: str,
+        durable_resolution_key: str | None = None,
     ) -> None:
-        self.transaction_identity = transaction_identity
-        if not isinstance(stable_durable_identity, str) or not stable_durable_identity.strip():
+        if not isinstance(transaction_identity, TransactionIdentity):
             raise TransactionIdentityError(
-                "stable_durable_identity must be non-empty"
+                "transaction_identity must be a valid TransactionIdentity"
             )
-        self.stable_durable_identity = stable_durable_identity
+        self.transaction_identity = transaction_identity
+        if durable_resolution_key is not None and (
+            not isinstance(durable_resolution_key, str)
+            or not durable_resolution_key.strip()
+        ):
+            raise TransactionIdentityError(
+                "durable_resolution_key must be non-empty when provided"
+            )
+        self.durable_resolution_key = durable_resolution_key
         super().__init__("commit outcome unknown")
 
     @property
     def resolution_hint(self) -> str:
-        return (
-            "Resolve by reading durable state using the stable durable identity "
-            "before any external side effect is repeated."
-        )
+        return COMMIT_UNKNOWN_RESOLUTION_HINT
 
 
 @dataclass(frozen=True)
 class RollbackOutcome:
     """Result of a rollback attempt.
 
-    An UNKNOWN transaction cannot be resolved by this generic contract.
-    A future backend-specific trusted resolver must inspect authoritative
-    durable state before any confirmed lifecycle transition is supported.
+    A durable resolution key, when present, is only a lookup locator. An
+    UNKNOWN transaction cannot be resolved by this generic contract; only a
+    backend-specific trusted resolver may inspect authoritative durable state.
     """
 
     kind: RollbackOutcomeKind
-    transaction_identity: TransactionIdentity | None
-    stable_durable_identity: str | None = None
+    transaction_identity: TransactionIdentity
+    durable_resolution_key: str | None = None
     resolution_hint: str | None = None
 
     def __post_init__(self) -> None:
@@ -219,16 +232,19 @@ class RollbackOutcome:
                 "transaction_identity must be a valid TransactionIdentity"
             )
         if self.kind == RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN:
-            if not isinstance(self.stable_durable_identity, str) or not self.stable_durable_identity.strip():
+            if self.durable_resolution_key is not None and (
+                not isinstance(self.durable_resolution_key, str)
+                or not self.durable_resolution_key.strip()
+            ):
                 raise TransactionOutcomeError(
-                    "unknown rollback outcomes require a non-empty stable durable identity"
+                    "durable_resolution_key must be non-empty when provided"
                 )
             if self.resolution_hint != ROLLBACK_UNKNOWN_RESOLUTION_HINT:
                 raise TransactionOutcomeError(
                     "unknown rollback outcomes require the safety resolution hint"
                 )
         elif self.kind == RollbackOutcomeKind.CONFIRMED_ROLLBACK:
-            if self.stable_durable_identity is not None or self.resolution_hint is not None:
+            if self.durable_resolution_key is not None or self.resolution_hint is not None:
                 raise TransactionOutcomeError(
                     "confirmed rollback outcomes cannot carry unknown-outcome metadata"
                 )
@@ -247,45 +263,57 @@ class RollbackOutcome:
         cls,
         transaction_identity: TransactionIdentity,
         *,
-        stable_durable_identity: str,
+        durable_resolution_key: str | None = None,
     ) -> "RollbackOutcome":
-        if not isinstance(stable_durable_identity, str) or not stable_durable_identity.strip():
+        if durable_resolution_key is not None and (
+            not isinstance(durable_resolution_key, str)
+            or not durable_resolution_key.strip()
+        ):
             raise TransactionIdentityError(
-                "stable_durable_identity must be non-empty"
+                "durable_resolution_key must be non-empty when provided"
             )
         return cls(
             RollbackOutcomeKind.ROLLBACK_OUTCOME_UNKNOWN,
             transaction_identity,
-            stable_durable_identity=stable_durable_identity,
+            durable_resolution_key=durable_resolution_key,
             resolution_hint=ROLLBACK_UNKNOWN_RESOLUTION_HINT,
         )
 
 
 class RollbackAttemptError(TransactionError):
-    """Rollback outcome could not be established."""
+    """Rollback outcome could not be established.
+
+    The transaction identity remains mandatory. A durable resolution key is
+    optional and is only a lookup locator for a backend-specific trusted
+    resolver, not evidence of the outcome.
+    """
 
     def __init__(
         self,
         transaction_identity: TransactionIdentity,
         *,
-        stable_durable_identity: str,
+        durable_resolution_key: str | None = None,
         rollback_detail: str | None = None,
     ) -> None:
-        self.transaction_identity = transaction_identity
-        if not isinstance(stable_durable_identity, str) or not stable_durable_identity.strip():
+        if not isinstance(transaction_identity, TransactionIdentity):
             raise TransactionIdentityError(
-                "stable_durable_identity must be non-empty"
+                "transaction_identity must be a valid TransactionIdentity"
             )
-        self.stable_durable_identity = stable_durable_identity
+        self.transaction_identity = transaction_identity
+        if durable_resolution_key is not None and (
+            not isinstance(durable_resolution_key, str)
+            or not durable_resolution_key.strip()
+        ):
+            raise TransactionIdentityError(
+                "durable_resolution_key must be non-empty when provided"
+            )
+        self.durable_resolution_key = durable_resolution_key
         self.rollback_detail = rollback_detail
         super().__init__("rollback outcome unknown")
 
     @property
     def resolution_hint(self) -> str:
-        return (
-            "Resolve the rollback durably before reusing this transaction "
-            "or starting another transaction."
-        )
+        return ROLLBACK_UNKNOWN_RESOLUTION_HINT
 
 
 class TransactionBodyRollbackError(TransactionError):
