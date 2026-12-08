@@ -78,11 +78,13 @@ class InjectedConnection(sqlite3.Connection):
         super().close()
 
 
-def initialize(path: Path) -> None:
+def initialize(path: Path, *, unique_values: bool = False) -> None:
     connection = sqlite3.connect(path)
     try:
+        value_constraint = " UNIQUE" if unique_values else ""
         connection.execute(
-            "CREATE TABLE values_store(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            "CREATE TABLE values_store("
+            f"key TEXT PRIMARY KEY, value TEXT NOT NULL{value_constraint})"
         )
         connection.commit()
     finally:
@@ -129,6 +131,12 @@ def test_writes_from_both_repositories_commit_together(tmp_path: Path):
     uow = SQLiteUnitOfWork(path, owner_id="test-owner")
     transaction, first, second = repositories(uow)
 
+    assert first.owning_transaction is transaction
+    assert second.owning_transaction is transaction
+    assert first._connection is transaction.connection
+    assert second._connection is transaction.connection
+    assert first._connection is second._connection
+
     first.put("a", "one")
     second.put("b", "two")
     transaction.commit()
@@ -143,32 +151,79 @@ def test_writes_from_both_repositories_commit_together(tmp_path: Path):
         check.close()
 
 
-@pytest.mark.parametrize("failing_repository", ["first", "second"])
-def test_failure_in_either_repository_rolls_back_both_writes(
+def test_failure_in_first_repository_rolls_back_both_writes(
     tmp_path: Path,
-    failing_repository: str,
 ):
-    path = tmp_path / f"rollback-{failing_repository}.sqlite"
+    path = tmp_path / "rollback-first-repository.sqlite"
     initialize(path)
     uow = SQLiteUnitOfWork(path, owner_id="test-owner")
-    _, first, second = repositories(uow)
+    transaction, first, second = repositories(uow)
 
     first.put("a", "one")
     second.put("b", "two")
-    if failing_repository == "first":
-        with pytest.raises(sqlite3.IntegrityError):
-            first.put("a", "duplicate")
-    else:
-        with pytest.raises(sqlite3.IntegrityError):
-            second.put("b", "duplicate")
+    with pytest.raises(sqlite3.IntegrityError):
+        first.put("a", "duplicate")
 
-    transaction = uow.active_transaction
-    assert transaction is not None
     transaction.rollback()
 
     check = sqlite3.connect(path)
     try:
         assert check.execute("SELECT COUNT(*) FROM values_store").fetchone()[0] == 0
+    finally:
+        check.close()
+
+
+def test_second_repository_first_write_failure_rolls_back_both_records(
+    tmp_path: Path,
+):
+    path = tmp_path / "rollback-second-repository.sqlite"
+    initialize(path, unique_values=True)
+    connections: list[InjectedConnection] = []
+
+    def factory(database_path: Path, timeout: float) -> InjectedConnection:
+        connection = sqlite3.connect(
+            database_path,
+            timeout=timeout,
+            isolation_level=None,
+            factory=InjectedConnection,
+        )
+        connection.rollback_calls = 0
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA synchronous=FULL")
+        connections.append(connection)
+        return connection
+
+    uow = SQLiteUnitOfWork(
+        path,
+        owner_id="test-owner",
+        connection_factory=factory,
+    )
+    transaction, first, second = repositories(uow)
+
+    assert first.owning_transaction is transaction
+    assert second.owning_transaction is transaction
+    assert first._connection is transaction.connection
+    assert second._connection is transaction.connection
+    assert first._connection is second._connection
+
+    first.put("a", "one")
+    with pytest.raises(sqlite3.IntegrityError):
+        second.put("b", "one")
+
+    transaction.rollback()
+    assert connections[0].rollback_calls == 1
+
+    with pytest.raises(TransactionStateError):
+        first.get("a")
+    with pytest.raises(TransactionStateError):
+        second.get("b")
+
+    check = sqlite3.connect(path)
+    try:
+        assert check.execute(
+            "SELECT key, value FROM values_store WHERE key IN ('a', 'b')"
+        ).fetchall() == []
     finally:
         check.close()
 
