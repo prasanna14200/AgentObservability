@@ -45,9 +45,11 @@ class KeyValueRepository(SQLiteBoundRepository):
 
 class InjectedConnection(sqlite3.Connection):
     fail_setup = False
+    fail_factory_setup = False
     fail_commit = False
     fail_rollback = False
     fail_close = False
+    factory_setup_error: BaseException | None = None
     rollback_calls = 0
     close_calls = 0
 
@@ -56,6 +58,10 @@ class InjectedConnection(sqlite3.Connection):
         sql: str,
         parameters: tuple[object, ...] = (),
     ) -> sqlite3.Cursor:
+        if self.fail_factory_setup and sql == "PRAGMA synchronous=FULL":
+            if self.factory_setup_error is not None:
+                raise self.factory_setup_error
+            raise OSError("injected default factory setup failure")
         if self.fail_setup and sql == "BEGIN IMMEDIATE":
             raise OSError("injected connection setup failure")
         return super().execute(sql, parameters)
@@ -96,6 +102,31 @@ def release_injected_connection(connection: InjectedConnection) -> None:
     connection.close()
 
 
+def patch_default_factory_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    setup_error: BaseException,
+    fail_close: bool,
+) -> list[InjectedConnection]:
+    original_connect = sqlite3.connect
+    connections: list[InjectedConnection] = []
+
+    def controlled_connect(database: str, **kwargs: object) -> InjectedConnection:
+        connection = original_connect(
+            database,
+            factory=InjectedConnection,
+            **kwargs,
+        )
+        connection.fail_factory_setup = True
+        connection.factory_setup_error = setup_error
+        connection.fail_close = fail_close
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", controlled_connect)
+    return connections
+
+
 def repositories(uow: SQLiteUnitOfWork):
     transaction = uow.begin()
     first = KeyValueRepository(
@@ -123,6 +154,72 @@ def test_two_repositories_retain_the_exact_uow_connection(tmp_path: Path):
     assert second.owning_transaction is transaction
 
     transaction.rollback()
+
+
+def test_default_connection_factory_setup_succeeds(tmp_path: Path):
+    uow = SQLiteUnitOfWork(tmp_path / "default-factory-success.sqlite", owner_id="owner")
+
+    transaction = uow.begin()
+
+    assert uow.active_transaction is transaction
+    assert transaction.connection.row_factory is sqlite3.Row
+    assert transaction.connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    transaction.rollback()
+
+
+def test_default_connection_factory_closes_after_setup_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    path = tmp_path / "default-factory-setup-failure.sqlite"
+    setup_error = OSError("injected default factory setup failure")
+    connections = patch_default_factory_connection(
+        monkeypatch,
+        setup_error=setup_error,
+        fail_close=False,
+    )
+    uow = SQLiteUnitOfWork(path, owner_id="owner")
+
+    with pytest.raises(OSError) as raised:
+        uow.begin()
+
+    assert raised.value is setup_error
+    assert connections[0].close_calls == 1
+    assert uow.active_transaction is None
+    assert uow.connection is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
+
+
+def test_default_connection_factory_preserves_setup_and_close_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    path = tmp_path / "default-factory-close-failure.sqlite"
+    setup_error = OSError("injected default factory setup failure")
+    connections = patch_default_factory_connection(
+        monkeypatch,
+        setup_error=setup_error,
+        fail_close=True,
+    )
+    uow = SQLiteUnitOfWork(path, owner_id="owner")
+
+    try:
+        with pytest.raises(SQLiteConnectionSetupError) as raised:
+            uow.begin()
+
+        connection = connections[0]
+        assert raised.value.setup_error is setup_error
+        assert isinstance(raised.value.connection_close_error, OSError)
+        assert str(raised.value.connection_close_error) == "injected connection close failure"
+        assert raised.value.__cause__ is setup_error
+        assert connection.close_calls == 1
+        assert not connection.in_transaction
+        assert connection.execute("SELECT 1").fetchone()[0] == 1
+        assert uow.active_transaction is None
+        assert uow.connection is None
+    finally:
+        release_injected_connection(connections[0])
 
 
 def test_writes_from_both_repositories_commit_together(tmp_path: Path):

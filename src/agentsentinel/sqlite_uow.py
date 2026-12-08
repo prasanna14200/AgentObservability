@@ -36,9 +36,19 @@ def _default_connection_factory(path: Path, timeout: float) -> sqlite3.Connectio
         isolation_level=None,
         check_same_thread=True,
     )
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA synchronous=FULL")
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA synchronous=FULL")
+    except BaseException as setup_error:
+        try:
+            connection.close()
+        except BaseException as close_error:
+            raise SQLiteConnectionSetupError(
+                setup_error,
+                close_error,
+            ) from setup_error
+        raise
     return connection
 
 
